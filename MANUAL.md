@@ -1,0 +1,570 @@
+# `vcs` & `vcs-server` User Manual
+
+## 1. Overview & Architecture
+
+`vcs` is a lightweight, zero-dependency, cross-platform version
+control system written in pure Python (3.9 or newer, standard
+library only). It consists of two
+standalone executables:
+* **`vcs` (Client):** Manages local project snapshots, computes
+  line-by-line diffs, tracks file changes without a staging area,
+  and synchronizes with a remote host over HTTP in single-batch
+  transfers.
+* **`vcs-server` (Server):** A multi-threaded HTTP server that
+  hosts multiple isolated repositories as single self-contained
+  `.zip` archives and includes a built-in Web UI.
+
+### Core Concepts
+
+* **Content-Addressable Storage (CAS):** Every file, directory
+  snapshot, and commit is hashed using **SHA-256** and compressed
+  with **zlib**. Identical files across different commits are
+  stored only once.
+* **Three Object Types:**
+  * **Blob:** The compressed raw contents of a single file.
+  * **Tree:** A JSON mapping of relative POSIX file paths
+    (`src/main.py`) to their corresponding Blob hashes.
+  * **Commit:** A JSON record containing a `tree` hash, a
+    `parent` commit hash, an `author`, a `timestamp` (with
+    timezone offset), and a `message`.
+* **No Staging Area:** Unlike Git (which requires `git add`
+  before committing), `vcs` scans the entire working directory
+  directly during `status`, `diff`, and `commit`, automatically
+  detecting new, modified, and deleted files. Because there is no
+  index, `vcs reset --soft` and `vcs reset --mixed` only move
+  `HEAD`; use `vcs reset --hard` to also rewrite workspace files.
+* **No Branches:** History is linear. Each commit points to a
+  single `parent`. Use tags to mark important commits. When
+  several users commit in parallel, `vcs pull` rebases local
+  commits on top of the remote `HEAD` (see *Team Workflow*).
+* **Single-File ZIP Repositories:** On the server, each
+  repository `<name>` is stored as `<storage_dir>/<name>.zip`.
+  Backups or migrations require only copying `.zip` files. `HEAD`
+  is kept in the ZIP comment; a push appends new objects in place
+  (an interrupted write is rolled back from `<name>.zip.journal`
+  on the next start), only `gc` rewrites the archive. Archives
+  from older servers (with a `HEAD` entry) are read as-is.
+* **Crash safety (client):** Objects and `HEAD` are written to
+  temp files and renamed into place. New objects are flushed to
+  disk together, before `HEAD` (or any other record) refers to
+  them; if a run dies before that (power loss), the next command
+  removes the objects it may have left damaged, and the next
+  commit or pull stores them again. Objects are checked against
+  their hash on checkout. Commands that rewrite
+  the working copy (`checkout`, `reset --hard`, `undo`, `pull`,
+  `gc`) first record their target in `.myvcs/TARGET`; if one is
+  interrupted (crash, Ctrl+C, a file locked by another program),
+  the next command finishes it before doing anything else. It
+  does not overwrite files you changed or added after the
+  interruption: it lists them and stops; copy them away and run
+  the command again, or run `vcs reset --soft` to keep all files
+  as they are. `.myvcs/INDEX` caches file sizes
+  and times so that unchanged files are not re-read; it is safe
+  to delete. Files just written by `clone`, `pull` or
+  `checkout` are read once more by the next command, so damage
+  from a power loss right after the write shows up as a change.
+  Only one vcs command runs in a working copy at a time
+  (`.myvcs/LOCK`); a second one stops with a message.
+  Objects are stored as `.myvcs/objects/<first 2 hex
+  digits>/<hash>`; working copies of older versions (one flat
+  directory) are converted automatically by the next command.
+* **File attributes:** a file rewritten by `pull`, `checkout`,
+  `reset`, `undo` or a merge keeps its attributes: read-only,
+  hidden and system, creation time, permissions (ACL) and
+  alternate data streams on Windows; owner and permission bits
+  (also "executable") on Linux and macOS. A read-only file is
+  overwritten and stays read-only; a deleted one is removed.
+  The modification time is new. Hard links are not kept: the
+  file gets its own copy.
+
+---
+
+## 2. Installation
+
+The client is `vcs` and the server is `vcs-server`; both import
+the `vcs*.py` modules next to them (for example `vcsrepo.py`,
+`vcsstore.py`, `vcsops.py`, `vcsweb.py`). Keep all files in one
+folder (a symlink to `vcs` or `vcs-server` from a `PATH`
+directory works).
+
+### macOS & Linux
+1. Copy all files to one folder and link the scripts into your
+   system `PATH`:
+   ```bash
+   chmod +x vcs vcs-server
+   sudo mkdir -p /usr/local/lib/vcs
+   sudo cp vcs vcs-server vcs*.py /usr/local/lib/vcs/
+   sudo ln -s /usr/local/lib/vcs/vcs /usr/local/bin/vcs
+   sudo ln -s /usr/local/lib/vcs/vcs-server \
+       /usr/local/bin/vcs-server
+   ```
+
+### Windows
+1. Place `vcs`, `vcs-server` and all `vcs*.py` modules into a
+   dedicated folder (e.g. `C:\Tools\vcs`).
+2. Create two wrapper batch files in the same folder:
+   * **`vcs.bat`:**
+     ```bat
+     @echo off
+     python "%~dp0vcs" %*
+     ```
+   * **`vcs-server.bat`:**
+     ```bat
+     @echo off
+     python "%~dp0vcs-server" %*
+     ```
+3. Add `C:\Tools\vcs` to your Windows **Path** environment
+   variable.
+
+---
+
+## 3. Server Reference (`vcs-server`)
+
+`vcs-server` requires no manual repository creation. Repositories
+are created automatically on the first `vcs push`.
+
+### Command-Line Options
+
+* `-p`, `--port` (default `42000`): TCP port the HTTP server
+  listens on.
+* `-s`, `--storage` (default `./server_storage`): Directory where
+  `<repo>.zip` files are stored.
+* `-m`, `--manual` (default `./MANUAL.md`): Path to `MANUAL.md`
+  rendered on the `/manual` web page.
+* `-b`, `--bind` (default `0.0.0.0`): Network interface to bind
+  to (`0.0.0.0` allows LAN access).
+* `-t`, `--token` (default: disabled): Optional Bearer
+  token required for API and Web UI operations.
+* `-u`, `--users`: Users file (JSON) with per-user tokens and
+  roles (see *Users & Roles*).
+* `--gen-token`: Print a new random token and its `token_sha256`,
+  then exit.
+* `--no-author-check` (default off): Accept pushed commits whose
+  `author` differs from the token owner.
+* `--public-ui` (default off): Allow unauthenticated access to
+  the Web UI (`/repo`, `/blob`, `/history`, `/commit`,
+  `/snapshot`) even when `--token` is set.
+* `--max-body` (default `4096`): Largest request body in MB.
+  Bodies are spooled to a temp file, not kept in memory; a single
+  file larger than this cannot be pushed.
+* `--cert` (default: none): TLS certificate file (PEM). Enables
+  HTTPS when used together with `--key`.
+* `--key` (default: none): TLS private key file (PEM).
+* `-h`, `--help`: Display built-in CLI help and exit.
+
+### Authentication & TLS
+
+* **Token:** When `-t/--token` or `-u/--users` is set, the server
+  requires `Authorization: Bearer <token>` for all API endpoints
+  (`/<repo>/info`, `/<repo>/objects/...`, `/<repo>/push`,
+  `/<repo>/objects` (POST), `/<repo>/missing`, `/<repo>/since`,
+  `/<repo>/fetch`, `/<repo>/gc`, `/repos`) and, by default, for
+  the Web UI endpoints (`/repo/<name>`, `/blob/<name>`,
+  `/history/<name>`, `/commit/<name>/<hash>`,
+  `/snapshot/<name>`). The `/` dashboard and `/manual` page
+  remain public.
+* **`--public-ui`:** Reverts the Web UI to public access while
+  keeping the API protected. Useful when colleagues should browse
+  repositories without a token.
+* **TLS:** Pass `--cert cert.pem --key key.pem` to serve HTTPS.
+  Without TLS, tokens are sent in plain text over the network —
+  use only on trusted LANs.
+* **Client side:** Configure the token with `vcs token <secret>`
+  or the `VCS_TOKEN` environment variable. The client warns when
+  a token is sent over plain HTTP.
+
+### Users & Roles
+
+The users file maps a user name to the SHA-256 of the user's
+token and a role. Tokens themselves are never stored on the
+server. The file is re-read automatically when it changes, so
+users can be added without a restart.
+
+```json
+{
+  "alice": {"token_sha256": "<hex>", "role": "write"},
+  "bob":   {"token_sha256": "<hex>", "role": "write"},
+  "carol": {"token_sha256": "<hex>", "role": "read"},
+  "root":  {"token_sha256": "<hex>", "role": "admin"}
+}
+```
+
+* `read`: Web UI, `/repos`, `info`, `objects`, `fetch` (clone and
+  pull).
+* `write`: Everything of `read` plus `push`.
+* `admin`: Everything of `write` plus `gc`; exempt from the
+  author check.
+
+* Create a token with `vcs-server --gen-token`, give the `token`
+  to the user and put the `token_sha256` into the users file.
+* A legacy `-t/--token` secret keeps working and acts as user
+  `admin` with the `admin` role.
+* **Author check:** on `push` by a non-admin, every new commit
+  must have `author` equal to the token owner's name; otherwise
+  the push is rejected with `403`. Users set their name with `vcs
+  user <name>`. Disable with `--no-author-check` (e.g. to import
+  old history without authors, or push it as an admin).
+* **Integrity check:** the server rejects a push (`400`) when an
+  object name is not a SHA-256 hash, an object does not match its
+  hash, or a new commit's tree has a path that is unsafe or
+  cannot exist on Windows: absolute, drive letter, `..`,
+  backslash, inside `.myvcs` (also as `.myvcs.` or `MYVCS~1`), a
+  name ending with a dot or space, a device name (`CON`, `NUL`,
+  `COM1`...), one of `<>:"|?*` or a control character. A path
+  that is both a file and a directory, or two paths that differ
+  only in letter case (`Makefile`, `makefile`), are rejected too.
+  The client applies the same checks to fetched objects and
+  before writing files to the working copy (letter case only on
+  Windows and macOS, where such files would collide).
+
+### Built-in Web Interface
+* **`/` (Repositories Dashboard):** Displays cards for all hosted
+  projects, latest commit metadata, archive size, and `vcs clone`
+  commands with a **Copy** button (copies the command to the
+  clipboard; on plain `http://` a fallback copy method is used,
+  since browsers allow the Clipboard API only over https or on
+  localhost).
+* **`/manual` (Documentation):** Renders `MANUAL.md` as a clean
+  web page. The renderer supports headings, paragraphs, nested
+  lists, fenced code, links, **bold**, *italic* and GFM tables
+  (alignment, `\|` escapes, wide tables scroll horizontally).
+* **`/repo/<name>` (Repository Browser):** GitHub-style folder
+  navigation. Folders and files are listed for the current level;
+  each file shows its size and the date, short hash and author of
+  the last commit that changed it (computed once per `HEAD` and
+  cached in memory). Click a folder to descend, use the
+  breadcrumbs to go back up. If the current folder contains
+  `README.md` or `README.txt` (case-insensitive), it is rendered
+  below the file list. Also shows commit history, the `vcs clone`
+  command with a **Copy** button and a **Download Snapshot
+  (.zip)** button.
+* **`/blob/<name>?path=<path>` (File Viewer):** Shows a file with
+  line numbers and its history: the last 16 commits that changed
+  the file (date, hash, author, message). When there are more, an
+  **All history** link opens the full list.
+* **`/history/<name>?path=<path>&page=<n>` (File History):** All
+  commits that changed a file, newest first, 50 per page. The
+  history of all files is computed in one pass after each push
+  and cached in memory.
+* **`/commit/<name>/<hash>` (Commit View):** Commit metadata
+  (hash, parent link, author, date, message), the changed files
+  with `A`/`M`/`D` status and `+`/`-` line counts, and a colored
+  unified diff per file. Binary files and files over 1 MB are
+  listed without a diff; the page shows at most 10000 diff lines.
+  Commit hashes in all tables link to this page.
+* **`/snapshot/<name>` (Snapshot Download):** Downloads the
+  `HEAD` tree as a `.zip` archive.
+
+---
+
+## 4. Client Reference (`vcs`)
+
+### Setup & Remote Management
+
+* `vcs init`: Creates a hidden `.myvcs/` directory in the current
+  working folder.
+* `vcs remote [<url>]`: With `<url>`: links the local folder to a
+  server URL (e.g. `vcs remote http://192.168.1.50:42000/my-app`).
+  Without arguments: prints the current remote. Validates that
+  the URL uses `http` or `https`.
+* `vcs token [<secret>|--clear]`: Without arguments: shows
+  whether a token is configured. With `<secret>`: saves it into
+  `.myvcs/config.json` (file mode `600`). With `--clear`: removes
+  it. Can also be set via the `VCS_TOKEN` environment variable.
+* `vcs user [<name>]`: Without arguments: prints the commit
+  author name. With `<name>`: saves it into `.myvcs/config.json`.
+  Fallbacks: the `VCS_USER` environment variable, then the OS
+  login name. Must match your user name on a server with a users
+  file.
+* `vcs repos <server_url>`: Lists all `.zip` repositories
+  available on the server.
+* `vcs clone <url> [dir]`: Clones a repository from the server
+  into a new folder and checks out `HEAD`. Rolls back `.myvcs/`
+  and the empty directory if the clone fails.
+
+### Daily Workflow
+
+* `vcs status [-s]`: Lists `[new]`, `[modified]`, and `[deleted]`
+  files compared to `HEAD`, with per-category counts.
+  `-s`/`--short` prints `A`/`M`/`D` prefixes for scripting.
+* `vcs diff [<commit>]`: Displays colored unified line-by-line
+  differences between the workspace and `HEAD`, or against a
+  specific commit. Files over 1 MB are reported as `Large file
+  <path> differs`.
+* `vcs commit [-m] "<message>"`: Saves the current workspace
+  snapshot as a new commit. Defaults to `"Update"`; empty
+  messages also become `"Update"`.
+* `vcs log [--oneline] [--stat] [--reverse]`: Prints commit
+  history from oldest to newest, so the latest commit is right
+  above the prompt (`hash`, date, author, message); `--reverse`
+  prints newest first. `--oneline` prints `<hash> <message>`;
+  `--stat` adds the file count per commit.
+* `vcs show <commit>`: Prints commit metadata (`hash`, `parent`,
+  `author`, `date`, `message`) and the list of files in its tree.
+
+### History & Rollback
+
+* `vcs reset [--soft|--mixed|--hard] [<commit>]`: Moves `HEAD` to
+  `<commit>` (or keeps current `HEAD` if omitted).
+  `--soft`/`--mixed` only move `HEAD` (no staging area exists);
+  `--hard` also overwrites workspace files to match the target
+  commit's tree, deleting files not present there. Empty
+  directories are removed, but directories present in the target
+  tree are preserved.
+* `vcs checkout [-f] <hash>`: Restores workspace files to a
+  specific commit (6+ character hash prefix) and removes empty
+  folders. Refuses to run over uncommitted changes unless
+  `-f`/`--force`.
+* `vcs undo [-f]`: Reverts the last commit (`HEAD`) and restores
+  files to its parent commit. Refuses to run over uncommitted
+  changes unless `-f`/`--force`.
+* `vcs tag [-f] [<name> [<commit>]]`: Without arguments: lists
+  all tags. With `<name>`: creates a tag at `<commit>` (or at
+  `HEAD` if omitted); an existing tag is moved only with `-f`.
+  Names: letters, digits, `.`, `_`, `-` (not first). Tags are
+  stored as plain files under `.myvcs/tags/`.
+
+Every command rejects options it does not know and extra
+arguments (a mistyped `--dry-run` must not run the real thing),
+and exits with code 1 on an error. Ctrl+C, Ctrl+Break, SIGTERM
+and SIGHUP cancel a command at once, also while it waits for the
+server: temp files are removed and the local state is kept. The
+exit code is 128 + the signal number (130 after Ctrl+C, 143
+after SIGTERM, 149 after Ctrl+Break).
+
+### Sync & Maintenance
+
+* `vcs push [--force] [--dry-run]`: Uploads the missing objects
+  reachable from `HEAD` in packs of about 64 MB (`VCS_PACK_MB`
+  environment variable): all packs but the last go to
+  `/<repo>/objects`, which stores objects without moving the
+  server `HEAD`; the last one carries `HEAD`. Packs are built in
+  a temp file, so memory does not grow with their size; each
+  request is retried 3 times on network errors, and an
+  interrupted push resumes: a rerun sends only objects the server
+  lacks. Fails if remote `HEAD` is ahead unless `--force` (`-f`)
+  is passed. `--dry-run` reports how many objects would be sent
+  without uploading. Validates the local commit chain before
+  sending.
+* `vcs pull [--dry-run]`: Downloads the missing objects in
+  batches of 1000 through a temp file (memory does not grow with
+  file size); every object is checked against its hash before it
+  is stored, so an interrupted pull resumes. If local `HEAD` is
+  behind, fast-forwards to remote `HEAD`; if both sides have new
+  commits, rebases the local commits on top of remote `HEAD` with
+  a three-way file merge. Refuses to run over uncommitted
+  changes. `--dry-run` reports how many objects would be
+  downloaded. Does not update `HEAD` if any objects are missing
+  or the archive is invalid.
+* `vcs pull --continue`: After fixing conflict markers, records
+  the resolved commit and replays the remaining local commits.
+* `vcs pull --abort`: Cancels a conflicted pull and restores
+  `HEAD` and the workspace to the state before the pull.
+* `vcs gc [N] [-f] [--dry-run]`: Prunes unreachable objects on
+  both server and client. If `N` is specified (e.g. `vcs gc 1`),
+  truncates history to keep only the last `N` commits and deletes
+  all older versions. Refuses to run when local `HEAD` is not on
+  the server (unpushed commits, or remote is ahead), because they
+  would be deleted; `-f` overrides this. Tags pointing to removed
+  commits are deleted. Updates `HEAD` and checks out the new tree
+  afterwards. Requires the `admin` role on a server with users;
+  refuses to run over uncommitted changes unless `-f`.
+  `--dry-run` currently prints a notice without changing
+  anything.
+* `vcs fsck`: Verifies local repository integrity: checks that
+  every commit, tree, and blob reachable from `HEAD` or a tag
+  exists, decompresses cleanly and matches its hash (each blob
+  is read once, by blocks), and that tree paths are safe. A
+  missing commit ends only its own history walk; the others
+  are still checked. Exits non-zero if problems are found.
+* `vcs clean [-f]`: Lists untracked files. With `-f`, deletes
+  them and removes empty directories (preserving directories
+  present in `HEAD`).
+
+### General
+
+| Command | Description |
+| :--- | :--- |
+| `vcs help` | Displays the built-in command summary. |
+| `vcs version` / `vcs --version` | Prints the client version. |
+
+---
+
+## 5. Ignoring Files (`.myvcsignore`)
+
+Create a `.myvcsignore` file in the root of your project to
+exclude temporary files or dependencies. Both exact names and
+glob patterns (`*`, `?`, `[]`) are supported:
+```text
+# Environments & dependencies
+venv
+node_modules
+.venv
+
+# Build outputs & secrets
+dist
+build
+.env
+*.log
+*.tmp
+```
+
+Built-in defaults also ignore `.myvcs`, `.git`, `__pycache__`,
+`.DS_Store`, `Thumbs.db`, `node_modules`, `.venv`, `venv`,
+`.idea`, `.vscode`, `*.pyc`, `*.pyo`, `*.log`, and `*.tmp`.
+
+Ignore rules apply to untracked files only: a file that is
+already in the repository stays tracked even if it matches a
+rule, so its changes are committed and nobody's commit deletes
+it by accident. To stop tracking a file, delete it, commit, and
+create it again (now it is ignored).
+
+---
+
+## 6. Common Use Cases
+
+### Start a New Project & Push
+```bash
+mkdir my-app && cd my-app
+vcs init
+vcs remote http://192.168.1.50:42000/my-app
+vcs commit -m "Initial commit"
+vcs push
+```
+
+### Keep Only the Latest Version (Erase Old History)
+```bash
+vcs gc 1
+```
+
+### Revert a Bad Commit Locally & on Server
+```bash
+vcs undo
+vcs push --force
+```
+
+### Discard Local Changes (Reset Workspace to HEAD)
+```bash
+vcs reset --hard
+```
+Restores every tracked file to the state of the current `HEAD`
+and removes files that are not in `HEAD`.
+
+### Move HEAD to an Earlier Commit
+```bash
+vcs reset --hard <commit>
+```
+Moves `HEAD` to `<commit>` and rewrites the workspace to match
+it. Use `--soft` (or `--mixed`) to move `HEAD` only and keep your
+working files untouched.
+
+> **Note:** `vcs reset` has no staging area to reset — `--soft`
+and `--mixed` behave identically. Use `--hard` to actually change
+files on disk. To revert the last commit while keeping history
+intact, use `vcs undo` instead.
+
+### Inspect a Commit Without Changing the Workspace
+```bash
+vcs show <commit>
+vcs diff <commit>
+vcs log --oneline --stat
+```
+
+### Tag a Release
+```bash
+vcs tag v1.0
+vcs tag v1.0 <commit>
+vcs tag
+```
+
+### Remove Untracked Files
+```bash
+vcs clean          # list only
+vcs clean -f       # actually delete
+```
+
+### Verify a Repository Before Pushing
+```bash
+vcs fsck
+vcs push --dry-run
+```
+
+### Team Workflow (Several Users)
+```bash
+# server admin
+vcs-server --gen-token          # once per user
+vcs-server -u users.json --cert cert.pem --key key.pem
+
+# each user
+vcs clone https://server:42000/my-app && cd my-app
+vcs token <my-token>
+vcs user alice
+# ... edit ...
+vcs commit -m "Fix parser"
+vcs pull                        # rebase onto teammates' work
+vcs push
+```
+If `vcs push` reports that remote `HEAD` has new commits, run
+`vcs pull` and push again. When the same lines were changed by
+both sides, `vcs pull` stops and marks the conflicting regions in
+the files:
+```text
+<<<<<<< remote
+teammate's version
+=======
+your version
+>>>>>>> local
+```
+Edit the files to the wanted result (removing the markers), then
+run `vcs pull --continue`; or run `vcs pull --abort` to return to
+the state before the pull. While a pull is in conflict, `commit`,
+`push`, `undo`, `gc`, `reset`, `checkout` and `clean -f` are
+refused (the files your commit added look untracked then).
+Changes touching adjacent lines are treated as conflicts. A file
+changed on one side and deleted on the other, and binary files
+changed on both sides, are reported as conflicts too (the changed
+or local version is kept in the workspace). When one side added a
+file `a` and the other a directory `a/`, the file is moved to
+`a~conflict` and reported; move or merge it, then continue. If
+the merged files cannot exist together (on Windows: two names
+that differ only in letter case), the pull is aborted: rename
+the file locally, commit and pull again.
+
+### Serve with Authentication and TLS
+```bash
+vcs-server -t secret --cert cert.pem --key key.pem
+vcs token secret
+vcs remote https://192.168.1.50:42000/my-app
+```
+
+### Public Web UI, Protected API
+```bash
+vcs-server -t secret --public-ui
+```
+The dashboard, `/manual`, `/repo/<name>`, `/blob/...`, and
+`/snapshot/...` remain public; all API calls require the token.
+
+---
+
+## 7. Limitations & Notes
+
+* **No branches or merge commits.** History is linear; concurrent
+  work is integrated by `vcs pull` (rebase). A push that is not
+  based on the current remote `HEAD` is rejected unless `--force`
+  is used.
+* **`gc N` rewrites history.** Commit hashes change. Other users'
+  `vcs pull` recognizes the rewritten commits by content (tree,
+  author, time, message): it switches to them and replays only
+  local commits made after the last common one.
+* **No staging area.** `vcs status`, `vcs diff`, and `vcs commit`
+  always operate on the full working tree.
+* **Roles are server-wide.** A users file grants the same role on
+  every repository; there are no per-repository permissions.
+* **Plain HTTP exposes the token.** Use `--cert`/`--key` on the
+  server and `https://` remotes when the network is not trusted.
+* **`gc --dry-run` is a no-op notice.** Server-side garbage
+  collection is not simulated in dry-run mode.
+* **Large repositories.** Push sends packs of about 64 MB, pull
+  fetches batches of 1000 objects, both print a line per
+  pack/batch; a single file must fit in the server `--max-body`
+  limit (4 GB by default).

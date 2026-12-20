@@ -1,0 +1,81 @@
+2026-12-20 Project paused; see docs/CONTINUE.TXT.
+2026-12-20 [81] Server default port 42000.
+2026-12-19 Project paused; see docs/CONTINUE.TXT.
+2026-12-19 Server redeployed; macOS pull checked.
+2026-12-19 [80] Python 3.9 support: rmtree, push body, tests.
+2026-12-19 [79] Pull: Bad CRC-32 on Python 3.9 (zip race).
+2026-12-19 Project paused; see docs/CONTINUE.TXT.
+2026-12-19 [78] Ctrl+C, signals stop all tools; Esc server.
+2026-12-19 Project paused; see docs/CONTINUE.TXT.
+2026-12-19 [76] Duplicated code removed (web, token, tmp rule).
+2026-12-19 [75] fsck checks tags, hashes, paths; export mode.
+2026-12-19 [74] Server: bad commits, users, shutdown, damage.
+2026-12-19 [73] CLI: flags, exit codes, tags, clone, config.
+2026-12-19 [72] Damaged history is an error; gc deletes last.
+2026-12-19 [71] Working copy lock; Ctrl+C stops thread pools.
+2026-12-19 [77] Checked-out files reread once, not cached.
+2026-12-19 [70] Unreadable directories stop the scan.
+2026-12-19 [69] Client reads commits and trees bounded, checked.
+2026-12-19 [68] Merge: Myers diff, merged files stored at once.
+2026-12-19 [67] Server request limits; no sending under locks.
+2026-12-19 [66] Tracked files stay tracked when ignored.
+2026-12-19 [65] Interrupted checkout resumes safely; locked file.
+2026-12-19 [64] Pull rebase: file/dir conflicts, safe continue.
+2026-12-19 [63] Repo locks per file (case); route names reserved.
+2026-12-19 [62] Windows-unsafe paths and case clashes refused.
+2026-12-19 [61] Server journal written atomically, validated.
+2026-12-19 [59] Fix: object flush at exit failed on Windows.
+2026-12-19 [59] Object fsync deferred to one flush before HEAD.
+2026-12-19 [60] Pull keeps attributes of overwritten files.
+2026-12-19 [55] Server deployed to 192.168.168.16:9000.
+2026-12-19 [56] Web UI checked; Copy fallback tested in node.
+2026-12-19 [15] Web UI in vcsweb.py; MANUAL.md at 65 columns.
+2026-12-19 [13] Pull after gc N matches commits by content.
+2026-12-19 [50] Server append: one central directory parse.
+2026-12-19 [51] Client objects in objects/ab/<hash>, migrated.
+2026-12-19 [58] pull: one scan, regex ignores, targeted checks.
+2026-12-19 [54] Big data test; faster scan, parallel checkout.
+2026-12-19 [53] Large files: bounded diff, merge, pages, fsck.
+2026-12-19 [49] Server: cached open archives, read-write lock.
+2026-12-19 [11] /missing, /since: transfer only new objects.
+2026-12-19 [47] Pull in batches through a temp file, by blocks.
+2026-12-19 [46] Push in 64 MB packs, /objects; server streams.
+2026-12-19 [57] Checkout journal .myvcs/TARGET, finished later.
+2026-12-19 [52] fsync of objects, HEAD, tags, config, REBASE.
+2026-12-19 [45] Stat cache .myvcs/INDEX; scan in threads.
+2026-12-19 [44] Client objects stored/checked out by 1 MB blocks.
+2026-12-19 Code review for large data: tasks 44-56 planned.
+2026-12-18 Project paused: docs/NOTES.TXT, docs/RESUME.TXT.
+2026-12-18 [43] vcs_export.py: offline export of a commit.
+2026-12-18 [42] Web UI commit page with per-file diffs.
+2026-12-18 [41] History index per HEAD; file history page.
+2026-12-18 [40] Web UI file page: last 16 commits of the file.
+2026-12-18 [39] docs/ADMIN.md: users and repositories guide.
+2026-12-18 vcs log lists oldest first; --reverse for newest.
+2026-12-18 [38] Web UI file list: size, date, commit, author.
+2026-12-18 [37] Web UI: Copy button for clone commands.
+2026-12-18 [35] vcs/CLAUDE.md added; docs use CR+LF.
+2026-12-18 [36] Server socket timeout, https clone hint.
+2026-12-18 [34] CLI: commit -m, gc N and clone errors.
+2026-12-18 [33] Markdown: "C#" headings, link scheme XSS.
+2026-12-18 [31] gc refuses unpushed commits; drops tags.
+2026-12-18 [30] materialize: a dir may become a file.
+2026-12-18 [32] e2e test runs vcs-cli.py/vcs-server.py.
+2026-12-18 [29] Server gc closes archive before replace.
+2026-12-18 [28] vcsstore fsync works on Windows.
+2026-12-18 [26,27] Object names, hashes, tree paths checked.
+2026-12-18 [10] Push appends in place; HEAD kept in zip comment.
+2026-12-18 [24] Lone "=======" no longer blocks pull --continue.
+2026-12-18 [12] Server: bad JSON in fetch/gc returns 400.
+2026-12-18 [6-9] Closed by tasks 16-19 (pull, guards, auth).
+2026-12-18 [1-5,14,23] Markdown renderer moved to vcsmd.py.
+2026-12-18 [1-4] GFM tables: escapes, alignment, ragged rows.
+2026-12-18 [5] CSS: scrollable tables, no wrap in commands.
+2026-12-18 [14,23] Inline links/italic, joined paragraphs.
+2026-12-18 [22] MANUAL.md: users, roles, team workflow, rebase.
+2026-12-18 [21] Tests: merge/auth unit tests, two-user e2e test.
+2026-12-18 [20] push: clear hint when a 409 race is reported.
+2026-12-18 [19] checkout/undo/gc refuse a dirty tree without -f.
+2026-12-18 [18] pull rebases local commits with 3-way merge.
+2026-12-18 [17] Commit author, TZ stamps, server author check.
+2026-12-18 [16] Server per-user tokens and roles (vcsauth.py).

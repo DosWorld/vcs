@@ -1,0 +1,6 @@
+VCS BACKLOG
+===========
+
+Every task: operations atomic, no data damage (see
+NOTES.TXT, "Reliability rules").
+

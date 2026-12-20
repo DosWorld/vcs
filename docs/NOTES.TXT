@@ -1,0 +1,423 @@
+VCS DEVELOPER NOTES
+===================
+
+Knowledge that is not visible in the code. Keep this
+file current; the session history is in HISTORY.TXT.
+
+Process
+-------
+- Before a task: "python vcs-cli.py pull" (run it
+  before writing the plan into BACKLOG.TXT: pull
+  refuses to run on a dirty working copy and has no
+  --force).
+- After a task: commit + push, message
+  "[<task number>] <description>".
+- Plans go to BACKLOG.TXT ("Awaiting approval: N")
+  and are implemented only after the user approves.
+- Notify the user: C:\bin\say.cmd "<phrase>" (UTF-8,
+  Russian, no encoding).
+- Tests: python -m unittest discover -s tests
+  (about 60 tests, 7 s; test_multi starts a real
+  server on a free port).
+- Formatting rules (CR+LF, 65 columns, 8.3 names) do
+  not apply to Python (user decision 2026-12-18).
+  8.3 names were treated as formatting too; the user
+  did not object. Documents: CR+LF, <= 65 columns.
+- Git Bash grep strips CR: check CR+LF with Python
+  (data.count(b"\r\n")), not with grep.
+
+Reliability rules (user request 2026-12-19)
+-------------------------------------------
+- Every write goes to a temp file next to the target
+  and is renamed over it; a failure leaves the target
+  as it was. HEAD is written last.
+- Server journal (task 61): written to
+  .<zip>.journal.tmp, fsynced, renamed; recover()
+  and open_readonly() use it only if its tail ends
+  with a whole ZIP end record (_journal()); a partial
+  one (old server version) is dropped unused.
+- Tree rules (task 62, vcsvalid.tree_problem): no
+  trailing dot/space, device names, <>:"|?* or
+  control chars in a component; not .myvcs or its
+  8.3 alias MYVCS~N (8.3 is off on this machine: the
+  alias rule is from the Windows naming rules, not
+  tested live); no path that is both a file and a
+  directory; no two paths differing only in case.
+  Server: every new commit (case always folded).
+  Client checkout and vcs_export: case folded only on
+  Windows/macOS (CASE_INSENSITIVE).
+- Server repo names (task 63): repo_lock and the
+  archive cache are keyed by os.path.normcase (one
+  key per file on Windows; checked: parallel pushes
+  to foo/Foo/FOO keep all 363 entries). Reserved
+  names (web routes): repo, blob, history, snapshot,
+  commit (vcsvalid.RESERVED_REPOS).
+- Pull rebase safety (task 64): a path that became
+  both a file and a directory in a merge is a
+  conflict, the file moved to '<path>~conflict'
+  (vcsmerge._split_file_dir). A merged tree that
+  still fails tree_problem (case clash) aborts the
+  pull. --continue refuses when HEAD != state cur
+  (the conflict checkout did not finish). reset,
+  checkout, clean -f are refused during a rebase.
+- Resume (task 65): resume_materialize() scans first;
+  HEAD is still the old commit, so a file that is
+  neither its old (HEAD tree) nor new (TARGET tree)
+  version was changed by the user: it refuses, lists
+  them, offers 'reset --soft' (drops TARGET, keeps
+  files, also with an empty HEAD). An OSError on a
+  working file (locked) is reported as _Busy with the
+  path; TARGET stays, the next command finishes.
+- Ignore (task 66): iter_workspace_files() skips
+  only untracked files; files of the HEAD tree stay
+  tracked (dirs holding them are walked; untracked
+  files there stay ignored). To stop tracking: delete
+  the file, commit, then recreate it.
+- Server limits (task 67): JSON requests (missing,
+  since, fetch, gc) <= JSON_MAX 64 MB, refused before
+  reading (client sends /missing in ASK_BATCH 100k
+  names; /since 'have' = local commit chain, hits the
+  cap only near 1M commits); fetch drops repeated
+  names; HEAD entry <= 256 bytes; commit/tree objects
+  <= META_MAX 256 MB packed and unpacked (getter,
+  vcshist._load). GET objects and negotiation answers
+  are prepared under the read lock and sent after it
+  (_send_file spools). vcsmd: backtick runs paired in
+  one pass (_closers): 1 MB worst case < 1 s (was
+  114 s); README read under the lock, rendered after.
+- Merge (task 68): vcsmerge._hunks = common prefix/
+  suffix + Myers (O((N+M)D)); over MAX_EDITS 2000 the
+  middle is one hunk. 60k lines with repeated lines:
+  0.02 s (difflib: > 2 min); 2000 scattered edits:
+  < 2 s. merge_trees(store=...) stores each merged
+  file at once: one file (<= 8 MB x 3) in memory.
+- Client commits/trees (task 69): _json_obj() reads
+  at most META_MAX via read_small and checks the
+  hash; load_commit decompresses once. read_object
+  (whole, unchecked) removed.
+- Scan (task 70): os.walk(onerror=...) stops with an
+  error on an unreadable directory (skipping it would
+  commit its files as deleted). The INDEX stat race
+  after a checkout is gone with task 77.
+- INDEX after a checkout (task 77, user chose (b)):
+  files written by materialize get no INDEX entry
+  (working files are not fsynced; after a power loss
+  one could hold zeros with matching size/time); the
+  next scan reads them once (after a 1 GB clone the
+  first status hashes 1 GB). Also removes the stat
+  race of a long checkout (task 70).
+- Concurrency (task 71): vcs-cli takes .myvcs/LOCK
+  (msvcrt.locking / fcntl.flock: freed by the OS when
+  the process dies, no stale locks) before anything
+  else in a working copy; a second command exits.
+  vcsrepo.parallel() runs every thread pool: on an
+  error or Ctrl+C queued items are cancelled. The
+  UNSYNCED marker is removed under its lock, only if
+  no new object run began meanwhile.
+- Damage (task 72): commit_tree raises CorruptObject
+  for a missing/damaged commit or tree (was {}: every
+  file looked new or deleted); vcs-cli main reports
+  it. The scan ignores it (tracked = {}), so
+  reset --hard to a good commit still works; commit
+  of the same files re-stores a lost tree. gc
+  (_gc_sync): fetch, check out the new HEAD, then
+  delete stale objects and tags.
+- CLI (task 73): COMMANDS table (flags, max args) and
+  parse_args() reject unknown options and extra
+  arguments; fail() prints and exits 1. Tags: name
+  [A-Za-z0-9_][A-Za-z0-9._-]* and is_safe_path,
+  atomic write, -f to move. Clone rollback runs on
+  any exception (Ctrl+C too) and deletes all it
+  wrote. load_config exits on a damaged file;
+  save_config: umask 077 and chmod before replace.
+- Server robustness (task 74): vcshist.load_commit
+  requires string fields (COMMIT_FIELDS); check_push
+  also rejects a stored parent that is not a commit.
+  vcsmd strips \x00/\x01 (its placeholder marks).
+  Users: a bad record is skipped, not the file.
+  A damaged repo ZIP gives 500 "damaged", not 400.
+  Shutdown: vcsops.drain_writes() after serve_forever
+  waits for RWLock writers; new writes raise
+  ShuttingDown (503). Size cache read once per blob.
+- fsck (task 75): walks HEAD and every tag; commits
+  and trees are hash-checked (load_commit/load_tree),
+  tree_problem() on each tree, blobs once each. A
+  missing commit ends only that walk. vcs_export
+  sets the export dir to 0777 & ~umask (mkdtemp:
+  0700).
+- Dedup (task 76): vcsweb._details uses vcshist
+  history/load_tree; VIEW_MAX only in vcsweb;
+  vcsrepo._token(); the '*.tmp' default ignore also
+  covers vcs temp files (no second rule); repo names
+  only via is_safe_repo_name.
+- Working files are replaced by vcsfile.replace
+  (task 60): Windows ReplaceFileW keeps attributes,
+  creation time, ACL, streams; read-only is cleared
+  and set back (a crash in between drops it). Cost:
+  ~0.45 ms per overwritten file in 8 threads (new
+  files: none). Fallback when ReplaceFileW fails: a
+  plain rename + hidden/system copied. POSIX: chown
+  (if allowed), then chmod. Only tested with mocks
+  (no Linux here). vcsfile.remove deletes read-only.
+- Objects are checked against their hash before they
+  replace anything (iter_object, checkout_object).
+- Object fsync is deferred (task 59): objects are
+  noted in _UNSYNCED and flushed by sync_objects(),
+  which every synced write (HEAD, TARGET, tags,
+  REBASE, config) and atexit call first. POSIX: one
+  os.sync(); Windows: fsync per object in WORKERS
+  threads (no flush-all without admin rights).
+  Measured on Windows, 20k files: commit 21.5 s ->
+  18.8 s; fsync was ~5 s of it. The first noted
+  object creates .myvcs/UNSYNCED (fsynced) before it
+  is renamed in; sync_objects() removes it. Found at
+  start: check_unsynced() verifies objects with mtime
+  >= marker - 2 s, deletes bad ones.
+  At exit (atexit) no thread pool can start: the
+  flush is serial (sync_objects(threads=False)).
+- zlib level stays 6 (task 59: user's decision).
+- Large data is read and written in 1 MB blocks
+  (vcsrepo.BLOCK); never whole files in memory.
+- store_file() reads a file once (hash + compress);
+  only files missing from INDEX reach it.
+- .myvcs/INDEX (StatCache): path -> size, mtime_ns,
+  sha. Entries of files changed < 2 s before they
+  were read are not saved (racy timestamps). A file
+  rewritten with the same size and a restored mtime
+  is not noticed (as in git). Deleting INDEX is safe.
+- scan_workspace() hashes/stores in WORKERS threads
+  (zlib, hashlib and file I/O release the GIL); temp
+  names carry pid + thread id (_tag()).
+- Push: vcsrepo.packs() splits missing objects by
+  PACK_BYTES (VCS_PACK_MB, 64); packs but the last go
+  to POST /<repo>/objects (objects only, HEAD kept),
+  the last with HEAD to /push, so a one-pack push is
+  the old protocol. 404 on /objects (old server):
+  one pack. post() retries network errors and
+  502/503/504 3 times.
+- Server checks pack objects by blocks
+  (vcsvalid.stream_ok) and copies them by blocks
+  (vcsstore.put, zip64 when needed); --max-body
+  limit (4096 MB) per request, body spooled to disk.
+- 700 MB random file (this PC): commit 18 s, 31 MB
+  RAM; push 3.7 s, 29 MB; server 46 MB; clone 8.6 s,
+  33 MB (was 4.2 s, 2.8 GB before task 47).
+- Pull: fetch_objects() asks FETCH_BATCH (1000)
+  objects per /fetch; the response goes to a temp
+  file in .myvcs (a ZIP cannot be parsed before its
+  end), then store_packed() checks each object by
+  blocks while writing it, then renames it (fsync is
+  deferred to sync_objects(), task 59).
+- Negotiation (task 11): /info?objects=0 gives HEAD
+  only (no list: 13 MB at 200k objects); old clients
+  get the list. Push: objects_since(local head, have
+  remote HEAD) -> POST /missing -> what the server
+  lacks (a blob of old history is not resent). Pull:
+  POST /since {head, have: local chain} -> objects of
+  the new commits; the client drops what it has.
+  404 (old server): full /info list. gc still uses
+  the full list.
+- check_push: every tree and blob of a new commit
+  must be stored or in the pack (was not checked).
+- Large file limits (task 53): vcsvalid.peek() reads
+  only the first N bytes of an object, unpacked_size()
+  counts by blocks; vcsstore.blocks(zf) gives objects
+  by blocks. vcs diff: > 1 MB (vcshist.DIFF_MAX_BYTES)
+  -> "Large file differs"; rebase merge: > 8 MB
+  (vcsmerge.MERGE_MAX_BYTES) -> binary conflict, local
+  kept; web blob/README: first 1 MB (VIEW_MAX);
+  snapshot and vcs_export stream and check hashes;
+  fsck checks each blob once, with its hash.
+- Big data test: VCS_BIG=1 python -m unittest
+  tests.test_big (VCS_BIG_MB, VCS_BIG_FILES; ~6 GB
+  temp, 4 min). tests/peakrun.py prints peak memory.
+  1 GB random file + 50k small files (this PC,
+  2026-12-19), time / peak memory:
+    commit 58.3 s 190 MB  push 22.4 s 61 MB
+    clone  96.4 s 173 MB  status 1.6 s 59 MB
+    commit  2.9 s  59 MB  push    1.1 s 51 MB
+    pull    8.9 s  95 MB  (one changed file)
+- Found by it: files written by checkout were not in
+  INDEX (first status/pull re-read everything; now
+  StatCache.put after materialize); checkout and
+  fetch store objects in WORKERS threads (clone 154
+  -> 96 s); pathlib.relative_to took 3.3 of 9 s of a
+  50k-file scan (plain strings now).
+- Task 58 (one-file pull, 50k files, profiled):
+  12.6 s -> 2.2 s. require_clean() returns its scan
+  and materialize(current=) reuses it; fnmatch per
+  name and pattern was 4.2 s (one regex now,
+  ignore_matcher); only new paths are checked for
+  dirs, only changed files for objects; empty dirs
+  are removed only above deleted files (other empty
+  dirs of the user stay).
+- os.scandir() stats are 10x faster but NTFS may
+  report stale size/mtime of open files: not used.
+- Client objects: obj_path() = objects/ab/<sha>
+  (task 51). migrate_objects() runs before every
+  command and moves flat objects of old copies (one
+  os.replace each, so it resumes). object_exists()
+  accepts only real hashes. Temp files stay in
+  objects/ (".new.*.tmp", ".in.*.tmp") or next to
+  the target.
+- Pull after server "gc N" (task 13): vcsrebase
+  _local_only() matches local commits to upstream
+  ones by hash or by _same() (tree, author,
+  timestamp, message: all but parent); only newer
+  local commits are replayed; none -> HEAD moves to
+  the rewritten commit.
+- materialize(tree, head): all checks first (unsafe
+  paths, missing objects, dir that cannot become a
+  file), then journal .myvcs/TARGET {tree, head},
+  working copy, HEAD, journal removed. vcs-cli runs
+  resume_materialize() before every command except
+  NO_RESUME (reset drops the journal itself). A
+  corrupt object found mid-way drops the journal.
+- fsync (sync=True, default of atomic_write_*):
+  objects, HEAD, tags, config, REBASE. Not synced:
+  working files and INDEX (rebuilt by reset --hard /
+  rescan). fsync costs ~0.65 ms per file here and
+  threads do not help.
+- 20k files x 20 KB (this PC): commit 30.5 s -> 10.7
+  s (threads) -> 20 s (fsync of objects); status
+  6.2 s without INDEX, 1.3 s with it.
+- zlib level 6: commit of 300 MB random data 7.9 s;
+  level 1 would be faster, format stays the same.
+
+Modules
+-------
+- vcs-cli.py      client commands, argument parsing
+- vcsrepo.py      client object store, workspace,
+                  materialize(), fetch_objects()
+- vcsrebase.py    pull rebase; vcsmerge.py 3-way merge
+- vcs-server.py   HTTP handler: auth, API, dispatch
+- vcsweb.py       web UI pages; raise NotFound -> 404
+- vcsops.py       server repo operations: gc,
+                  check_push, negotiate, repo_lock,
+                  archive cache (no HTTP)
+- vcsstore.py     archive format, append + journal,
+                  getter(), open_readonly()
+- vcshist.py      history walk, history_index(),
+                  commit_diff() (server web UI)
+- vcsvalid.py     names, hashes, safe paths, repo
+                  names, SharedZip (client and
+                  server)
+- vcsfile.py      replace/remove a working file
+                  keeping its attributes
+- vcsauth.py      users file, roles
+- vcsmd.py        Markdown renderer
+- vcs_export.py   offline export of a commit
+- vcssig.py       stop signals, interruptible(),
+                  Esc watcher (task 78)
+- vcspack.py      objects_since(): commits from a
+                  head back to a known one (client
+                  push, server /since)
+
+Stopping (task 78)
+------------------
+- Stop signals: SIGINT, SIGTERM, SIGBREAK (Windows
+  Ctrl+Break), SIGHUP (not if ignored: nohup).
+  cli/export: the first one raises Interrupted and
+  sets all to SIG_IGN, so cleanup is not broken;
+  exit 128 + signum. Handlers are installed in
+  __main__ only (tests import the modules).
+- Windows: Ctrl+C does not break a socket wait; it
+  acts at the socket timeout (measured: 6 s timeout
+  -> 6 s). vcsrepo.http_read runs urlopen and the
+  read in a daemon thread (vcssig.interruptible);
+  lock and Event waits are interruptible (3.14).
+- Server Esc: Windows msvcrt; stdin must pass
+  GetConsoleMode (NUL passes isatty()). POSIX:
+  cbreak (ISIG kept), restored at exit; reads only
+  in the foreground (else SIGTTIN stops it); Esc
+  followed at once by more bytes is a key sequence.
+  Verified live on Windows only (no Linux here).
+- Tests: a console child inherits "ignore Ctrl+C"
+  from this harness; tests use a new process group
+  and CTRL_BREAK_EVENT. srvutil gives the server
+  stdin=DEVNULL (no key watcher).
+
+ZIP read by many threads (task 79)
+----------------------------------
+- Python < 3.10.14 (macOS CLT ships 3.9.6): ZipFile
+  .open() calls the file's tell() outside the zip
+  lock; it races another thread's buffered read,
+  which then reads from a wrong offset: Bad CRC-32
+  (pull: ~1 in 10 runs, 8 workers, 3000 objects).
+  Fixed in CPython 3.10.x and 3.11+.
+- Every ZipFile shared by threads is a SharedZip
+  (vcsvalid): seek/read/tell of the file under one
+  lock. Users: client _fetch_batch, server Archive.
+- Test with a full Python 3.9 build; the Windows
+  embeddable one ignores the script dir (._pth).
+
+Python 3.9 compatibility (task 80)
+----------------------------------
+- Minimum 3.9 (macOS CLT); tests pass on 3.9.6 and
+  3.14. Newer-only APIs met so far: rmtree(onexc)
+  3.12 (onerror before), st_birthtime_ns on Windows
+  3.12 (st_ctime_ns before), SpooledTemporaryFile
+  .seekable() 3.11 (ZipFile.open() needs it: a push
+  body is read through SharedZip).
+- Run: the Windows embeddable 3.9.6 zip with
+  python39._pth deleted (else the script dir and
+  tests/ are not on sys.path), then
+  python -m unittest discover -s tests.
+
+Server append cost (task 50, decided 2026-12-19)
+------------------------------------------------
+- A push rewrites the central directory of the repo
+  ZIP; Python parses it in ~0.7 s at 200k entries.
+  append() now parses once (mode "a" gives
+  start_dir); a one-file push into a 200k-object
+  repo: 2.7 s -> 2.1 s (the rest: that parse and
+  reopening the archive cache for the next request).
+- One ZIP pack per push would make pushes O(new) but
+  breaks "one repo = one .zip" (backup by copy):
+  rejected while pushes stay ~2 s.
+
+Server caches (in memory, per process)
+--------------------------------------
+- vcsops.archive(path): open ZipFile + object names
+  + HEAD + memo (get_repo_details), keyed by (mtime,
+  size); shared by reader threads. Writers (push,
+  gc) call drop() first: Windows cannot replace or
+  safely append to a file held open. 200k objects:
+  first request 0.76 s, then 2 ms (was 0.72 s each).
+- get_repo_lock() is an RWLock: GET pages, /info,
+  /fetch, /missing, /since read; push, gc write. Not
+  reentrant: never nest two locks of one repo.
+- _REPO_CACHE: repo -> (HEAD, {"index": path ->
+  commits}); rebuilt on the first page after HEAD
+  changes. _SIZE_CACHE: blob -> size, cleared at
+  100k entries.
+
+Performance (measured 2026-12-18, this PC)
+------------------------------------------
+Synthetic repo 2000 commits x 1000 files (85 MB):
+- get_repo_details (every web page): 0.14 s, grows
+  with history length -> task 11 should cache it.
+- history_index (one walk per HEAD): 1.7 s, done
+  under the repo lock (blocks push/fetch once).
+- commit diff page: 2 ms; difflib 20k lines: 0.1 s.
+200 commits x 300 files: all of the above < 0.06 s.
+
+Deployment
+----------
+Redeployed 2026-12-19 after task 80: the server at
+192.168.168.16:9000 runs the current version; the
+macOS client (Python 3.9.6) pulls fine.
+Claude has no access to it: the user deploys.
+On upgrade the server gets all *.py files and
+MANUAL.md, then a restart. Old clients keep working
+(full /info list); new clients fall back on an old
+server.
+
+Server port (task 81)
+---------------------
+- Default 42000 (DEFAULT_PORT): unassigned at IANA,
+  below the ephemeral range 49152-65535.
+- The live server runs with -p 9000; a new default
+  does not change it, nor remotes stored in clients.
+- No Host header (HTTP/1.0): page URLs use the port
+  the server listens on.
