@@ -2,6 +2,10 @@
 
 A lightweight, zero-dependency, Git-like version control system written in pure Python (3.9+, standard library only), designed for internal use by small teams (1–3 developers).
 
+## Disclaimer
+
+Designed for personal use, home labs, and small trusted teams with a focus on simplicity—not intended for enterprise or security-critical environments.
+
 It consists of two standalone tools:
 * **`vcs`**: CLI client for local snapshots, diffs, and HTTP sync.
 * **`vcs-server`**: Multi-threaded HTTP server with a built-in GitHub-style Web UI that stores each repository as a single `.zip` archive.
