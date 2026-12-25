@@ -12,7 +12,6 @@ HTTP handler in vcs-server.py sends them.
 from __future__ import annotations
 
 import html
-import tempfile
 import time
 import zipfile
 import zlib
@@ -20,9 +19,11 @@ from pathlib import Path
 from urllib.parse import quote
 
 import vcsstore
-from vcshist import commit_diff, history, history_index, load_tree
+from vcshidx import count_of, repo_count, repo_index
+from vcsidx import IndexedZip
+from vcshist import commit_diff, commit_info, history, load_tree
 from vcsmd import markdown_to_html
-from vcsops import SPOOL_BYTES, memo, open_repo, repo_lock
+from vcsops import memo, name_key, open_repo, repo_lock, spooled
 from vcsvalid import (is_safe_path, is_safe_repo_name, is_sha,
                       peek, unpacked, unpacked_size)
 
@@ -261,88 +262,94 @@ def _snap_file(zin, zout, blob: str, name: str) -> None:
             w.write(chunk)
 
 
-def get_repo_details(zpath: Path) -> dict:
-    """Summary and full commit list of a repo; computed
-    once per archive version."""
-    return memo(zpath, "details", lambda: _details(zpath))
+RECENT = 20  # commits listed on the repo page
 
 
-def _details(zpath: Path) -> dict:
-    repo_name = zpath.stem
-    size_kb = round(zpath.stat().st_size / 1024, 1)
-    head = ""
-    last_msg = "No commits yet"
-    last_time = "—"
-    commit_count = 0
-    commits = []
-    tree = {}
+def _walk(zf: zipfile.ZipFile, count=None) -> dict:
+    """Head, last message and time, commit count, the
+    RECENT newest commits and the HEAD tree hash of an
+    open repo ZIP. count(head): the commit count, or
+    None to count by a whole history walk."""
+    head = vcsstore.read_head(zf)
+    out = {"head": head, "last_msg": "No commits yet",
+           "last_time": "\u2014", "commit_count": 0,
+           "commits": [], "tree_sha": ""}
+    known = count(head) if count and head else None
+    for sha, c in history(vcsstore.getter(zf), head):
+        if not out["commit_count"]:
+            out.update(last_msg=c["message"], tree_sha=c["tree"],
+                       last_time=c.get("timestamp", "\u2014"))
+        if out["commit_count"] < RECENT:
+            out["commits"].append(commit_info(sha, c))
+        out["commit_count"] += 1
+        if known is not None and out["commit_count"] >= RECENT:
+            break
+    if head and not out["commit_count"]:
+        out["last_msg"] = "Corrupted commit object"
+    elif known is not None:
+        out["commit_count"] = known
+    return out
 
+
+def _summary(zpath: Path, opener, tree: bool, count) -> dict:
+    """_walk() of zpath opened by opener, with name and
+    size; tree: also the HEAD tree (path -> blob);
+    count(zpath, zf, head): see _walk."""
+    info = {"name": zpath.stem, "head": "", "commits": [],
+            "size_kb": round(zpath.stat().st_size / 1024, 1),
+            "commit_count": 0, "last_time": "\u2014",
+            "tree": {}}
     if zipfile.is_zipfile(zpath):
-        with open_repo(zpath) as zf:
-            get = vcsstore.getter(zf)
-            head = vcsstore.read_head(zf)
-            for sha, c in history(get, head):
-                if not commits:
-                    last_msg = c["message"]
-                    last_time = c.get("timestamp", "—")
-                    tree = load_tree(get, c["tree"])
-                commits.append({
-                    "hash": sha,
-                    "timestamp": c.get("timestamp", ""),
-                    "author": c.get("author", ""),
-                    "message": c["message"],
-                })
-            commit_count = len(commits)
-            if head and not commits:
-                last_msg = "Corrupted commit object"
+        with opener(zpath) as zf:
+            info.update(_walk(zf, lambda h: count(zpath, zf, h)))
+            if tree:
+                info["tree"] = load_tree(vcsstore.getter(zf),
+                                         info["tree_sha"])
     else:
-        last_msg = "Corrupted archive (remove or push --force)"
+        info["last_msg"] = ("Corrupted archive (remove or "
+                            "push --force)")
+    info["short_head"] = info["head"][:8] or "empty"
+    return info
 
-    return {
-        "name": repo_name,
-        "head": head,
-        "short_head": head[:8] if head else "empty",
-        "size_kb": size_kb,
-        "last_msg": last_msg,
-        "last_time": last_time,
-        "commit_count": commit_count,
-        "commits": commits,
-        "tree": tree,
-    }
+
+def get_repo_details(zpath: Path) -> dict:
+    """Summary, RECENT commits and HEAD tree of a repo;
+    computed once per archive version (cached with the
+    open archive)."""
+    return memo(zpath, "details", lambda: _summary(
+        zpath, open_repo, True, repo_count))
+
+
+_SUMMARIES: dict[str, tuple[tuple, dict]] = {}
+
+
+def repo_summary(zpath: Path) -> dict:
+    """Dashboard card data, kept per archive version
+    (a few hundred bytes); read with an IndexedZip not
+    kept in the archive cache; the commit count from the
+    index file if it is of HEAD. Call under the repo
+    lock."""
+    st = zpath.stat()
+    stamp, key = (st.st_mtime_ns, st.st_size), name_key(zpath)
+    entry = _SUMMARIES.get(key)
+    if entry is None or entry[0] != stamp:
+        info = _summary(zpath, IndexedZip, False,
+                        lambda z, _, h: count_of(z, h))
+        del info["commits"], info["tree"]
+        entry = _SUMMARIES[key] = (stamp, info)
+    return entry[1]
 
 
 CACHE_MAX = 100_000
 FILE_HISTORY = 16
 HISTORY_PAGE = 50
 _SIZE_CACHE: dict[str, int] = {}
-_REPO_CACHE: dict[str, tuple[str, dict]] = {}
-
-
-def cached(repo: str, head: str, key, compute):
-    """Per-repo cache of values derived from HEAD; it is
-    dropped when HEAD changes."""
-    entry = _REPO_CACHE.get(repo)
-    if entry is None or entry[0] != head:
-        entry = (head, {})
-        _REPO_CACHE[repo] = entry
-    if key not in entry[1]:
-        entry[1][key] = compute()
-    return entry[1][key]
-
-
-def repo_index(repo: str, zf: zipfile.ZipFile,
-               head: str) -> dict[str, list[dict]]:
-    """History index of a repo: one walk per HEAD."""
-    return cached(repo, head, "index", lambda: history_index(
-        vcsstore.getter(zf), head))
-
-
-def file_stats(repo: str, zf: zipfile.ZipFile, head: str,
+def file_stats(zpath: Path, zf: zipfile.ZipFile, head: str,
                files: dict[str, str]) -> dict[str, dict]:
     """Path -> size + last change for files {path: blob}.
     Sizes are cached by blob hash (immutable objects)."""
     sizes = vcsstore.blocks(zf)
-    index = repo_index(repo, zf, head)
+    index = repo_index(zpath, zf, head)
     out = {}
     for path, blob in files.items():
         size = _SIZE_CACHE.get(blob)  # shared by threads
@@ -428,7 +435,7 @@ def index_page(storage: Path, base: str) -> str:
         if not is_safe_repo_name(zpath.stem):
             continue
         with repo_lock(zpath.stem).read():
-            info = get_repo_details(zpath)
+            info = repo_summary(zpath)
         clone_cmd = f"vcs clone {base}/{info['name']}"
         cards.append(f"""
         <div class="card">
@@ -472,7 +479,7 @@ def repo_page(storage: Path, repo_name: str, query: dict,
             with open_repo(zip_path) as zf:
                 readme = _readme(files, tree, zf)
                 stats = file_stats(
-                    repo_name, zf, info["head"],
+                    zip_path, zf, info["head"],
                     {fp: tree[fp] for _, fp in files})
     if prefix and not any(p.startswith(prefix) for p in tree):
         raise NotFound("Directory not found")
@@ -519,7 +526,7 @@ def repo_page(storage: Path, repo_name: str, query: dict,
     else:
         files_html = "<p class='meta'>This folder is empty.</p>"
 
-    commits_html = commits_table(repo_name, info["commits"][:20])
+    commits_html = commits_table(repo_name, info["commits"])
 
     body = f"""
     <div class="panel">
@@ -556,7 +563,7 @@ def blob_page(storage: Path, repo_name: str, query: dict) -> str:
         with open_repo(zip_path) as zf:
             raw, cut = peek(vcsstore.blocks(zf)(
                 blob_hash) or (), VIEW_MAX)
-            changes = repo_index(repo_name, zf,
+            changes = repo_index(zip_path, zf,
                                  info["head"]).get(req_path, [])
 
     history_link = (
@@ -647,7 +654,7 @@ def history_page(storage: Path, repo_name: str, query: dict) -> str:
     with repo_lock(repo_name).read():
         with open_repo(zip_path) as zf:
             head = vcsstore.read_head(zf)
-            commits = repo_index(repo_name, zf, head).get(req_path)
+            commits = repo_index(zip_path, zf, head).get(req_path)
     if not commits:
         raise NotFound("No history for this path")
     pages = (len(commits) + HISTORY_PAGE - 1) // HISTORY_PAGE
@@ -677,8 +684,8 @@ def snapshot(storage: Path, repo_name: str):
     """HEAD files as a deflated ZIP in a spooled temp
     file (the caller sends and closes it)."""
     zip_path = _repo_zip(storage, repo_name)
-    spool = tempfile.SpooledTemporaryFile(SPOOL_BYTES)
-    try:
+
+    def fill(spool):
         with repo_lock(repo_name).read():
             info = get_repo_details(zip_path)
             with open_repo(zip_path) as zin, \
@@ -688,7 +695,4 @@ def snapshot(storage: Path, repo_name: str):
                     if is_safe_path(fpath):
                         _snap_file(zin, zout, blob,
                                    f"{repo_name}/{fpath}")
-    except BaseException:
-        spool.close()
-        raise
-    return spool
+    return spooled(fill)

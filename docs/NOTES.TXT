@@ -17,8 +17,10 @@ Process
 - Notify the user: C:\bin\say.cmd "<phrase>" (UTF-8,
   Russian, no encoding).
 - Tests: python -m unittest discover -s tests
-  (about 60 tests, 7 s; test_multi starts a real
-  server on a free port).
+  (262 tests, 3-5 min; test_multi and test_srv
+  start real servers on free ports; Windows-only
+  tests are skipped elsewhere). On macOS the notify
+  script is /Users/admin/bin/say.cmd.
 - Formatting rules (CR+LF, 65 columns, 8.3 names) do
   not apply to Python (user decision 2026-12-18).
   8.3 names were treated as formatting too; the user
@@ -284,6 +286,38 @@ Reliability rules (user request 2026-12-19)
 - zlib level 6: commit of 300 MB random data 7.9 s;
   level 1 would be faster, format stays the same.
 
+Web UI login (task 84)
+----------------------
+- Basic (user + token as password) is taken only for
+  GET web pages with a repo (matched route), where a
+  401 carries the WWW-Authenticate challenge. The
+  name must be the token owner's (open mode: not
+  checked). API stays
+  Bearer only: browsers resend cached Basic
+  credentials on cross-site POSTs (CSRF: gc, push).
+
+Progress bar (task 85)
+----------------------
+- vcsprog.Progress is opened by the code that owns a
+  loop (push, fetch_objects, StatCache.scan,
+  materialize, fsck, gc, export). Lower layers report
+  to the open one: received()/counted() for bytes,
+  clear() before a print. No-ops without a bar, so no
+  parameters go through the layers. One bar at a
+  time: they are not nested.
+- Call vcsprog.clear() before any print inside a bar.
+- The bar is drawn only from updates (no timer), at
+  most every 0.1 s and not before 0.5 s. After exit,
+  updates of threads still running are ignored.
+- Push: done = bytes of the object files; the read
+  position in the pack ZIP is scaled to them. A retry
+  goes back to the pack start. It counts what was
+  given to the socket, so it can run a bit ahead.
+- http_read copies with read1(): read() would wait
+  for a full 1 MB block (10 s at 100 KB/s).
+- Tests set vcsprog.DELAY = INTERVAL = 0 in the tool
+  process (tests/test_prog.py EAGER).
+
 Modules
 -------
 - vcs-cli.py      client commands, argument parsing
@@ -299,6 +333,10 @@ Modules
                   getter(), open_readonly()
 - vcshist.py      history walk, history_index(),
                   commit_diff() (server web UI)
+- vcsidx.py       compact object index of a server
+                  archive (IndexedZip)
+- vcshidx.py      file history index cache: memory
+                  LRU + <repo>.zip.idx (task 107)
 - vcsvalid.py     names, hashes, safe paths, repo
                   names, SharedZip (client and
                   server)
@@ -307,11 +345,26 @@ Modules
 - vcsauth.py      users file, roles
 - vcsmd.py        Markdown renderer
 - vcs_export.py   offline export of a commit
+- vcsprog.py      progress bar (client, export)
+- vcsstart.py     Ctrl+C while modules load (111)
 - vcssig.py       stop signals, interruptible(),
                   Esc watcher (task 78)
 - vcspack.py      objects_since(): commits from a
                   head back to a known one (client
                   push, server /since)
+
+Working copy check (tasks 82, 83)
+---------------------------------
+- vcsrepo.repo_problem(): vcs-cli __main__ calls it
+  once for every command not in NO_COPY, before the
+  lock, migration and resume (a damaged .myvcs is
+  not touched). Commands do no check of their own.
+- Damage: objects/ missing, or objects or tags not a
+  directory. init repairs only a missing objects/
+  with HEAD empty or absent (else history is lost).
+- A clone has no config: its token comes only from
+  VCS_TOKEN and is not saved. HTTP errors are
+  printed by server_error() (hint on 401).
 
 Stopping (task 78)
 ------------------
@@ -404,10 +457,10 @@ Synthetic repo 2000 commits x 1000 files (85 MB):
 
 Deployment
 ----------
-Redeployed 2026-12-19 after task 80: the server at
-192.168.168.16:9000 runs the current version; the
-macOS client (Python 3.9.6) pulls fine.
-Claude has no access to it: the user deploys.
+The server is https://developers.com.ua:42000
+(Ubuntu, systemd unit vcs, files in /opt/vcs,
+storage /storage/vcs). The remote of this working
+copy is https://developers.com.ua:42000/vcs.
 On upgrade the server gets all *.py files and
 MANUAL.md, then a restart. Old clients keep working
 (full /info list); new clients fall back on an old
@@ -417,7 +470,208 @@ Server port (task 81)
 ---------------------
 - Default 42000 (DEFAULT_PORT): unassigned at IANA,
   below the ephemeral range 49152-65535.
-- The live server runs with -p 9000; a new default
-  does not change it, nor remotes stored in clients.
+- The live server uses 42000 (see Deployment). A
+  new default does not change remotes stored in
+  clients.
 - No Host header (HTTP/1.0): page URLs use the port
   the server listens on.
+
+Push notifications (task 86)
+----------------------------
+- vcsntfy.py; setup is in ADMIN.md, section 2.
+- Hook in _push (vcs-server.py): NOTIFY.prepare() runs
+  under the repo write lock, while the object getter
+  is valid (before append); NOTIFY.send() runs after a
+  successful append, outside the lock.
+- Objects-only packs are skipped: a big push comes in
+  several packs and only the last one moves HEAD.
+  They, and pushes with nothing new, keep
+  new_head == old_head.
+- Sending is a daemon thread (urllib, 10 s), so the
+  client never waits and a push never fails. No retry;
+  server stop drops unsent messages.
+- One daemon thread per push; it may live up to 2x10 s
+  when ntfy is unreachable. Fine at this scale.
+- The walks under the lock are capped at MAX_WALK
+  (1000) commits, the old history of a rewrite too.
+- Settings are reloaded when mtime or size changes. A
+  bad file means off, one stderr line per change.
+- Topics: characters outside [-_A-Za-z0-9] become
+  "_", cut to 64 (ntfy rule); a repo "a.b" and "a_b"
+  therefore share a topic.
+- The token is checked to be printable ASCII because
+  http.client quotes a bad header value in its error.
+  Redirects are refused: urllib would turn the POST
+  into a GET and forward Authorization.
+Server review fixes (2026-12-25)
+--------------------------------
+- Errors (task 87): ZipRepoHandler.send_error() puts
+  only the standard reason in the status line (user
+  text there allowed CR/LF header injection, and
+  non-Latin-1 text gave 500); the detail is a
+  text/plain UTF-8 body, which the client prints.
+- Repo names (task 88): vcsops.name_key() folds case
+  when CASE_INSENSITIVE (normcase does on Windows
+  only): Foo/foo on macOS were two locks of one ZIP
+  (parallel pushes gave 500s and lost objects).
+  repo_lock, archive cache and vcsweb cached() use it.
+- TLS (task 89): the listen socket is wrapped with
+  do_handshake_on_connect=False; ZipRepoHandler
+  .setup() runs the handshake in the request thread
+  (HANDSHAKE_TIMEOUT 30 s). In accept() one silent
+  client stopped the server. handle_error() is quiet
+  for ConnectionError, SSLError and timeouts.
+- Push trees (task 90): check_push reads each new
+  commit's tree with vcshist.read_tree() (None: not
+  a tree); load_tree() gave {} for a blob, so such a
+  commit was accepted and broke every client.
+- Force push (task 98, user decision): check_push
+  gives 403 when a push overwrites remote history
+  (old HEAD not in the new one) and the user is not
+  admin. force=1 of a fast-forward stays allowed:
+  the client sends it with every 'push --force'.
+- reset --hard (task 99, user decision): without a
+  commit it resets to the server HEAD (vcs-cli
+  server_target: remote_head + fetch_head, shared
+  with pull); no remote: local HEAD; network error:
+  exit 1 with a hint. The client keeps no copy of
+  the server HEAD, so before this the only way out
+  of unrelated histories (zrdx: server import
+  without history) was 'reset --hard <server hash>'.
+- Installed tool (task 100): ~/bin/vcs was a copy
+  in ~/vcs (stale: no progress bar); since
+  2026-12-25 it is a symlink to this tree's
+  vcs-cli.py, so 'vcs commit/push' run the code being
+  edited: keep the tree working between commands.
+  Bump VERSION in vcs-cli.py for releases.
+  tests/test_inst.py checks that MANUAL section 2
+  names and copies only existing files.
+- Push walk (task 91): check_push walks new_head
+  down to old_head once (_new_commits): a fast-
+  forward reads only the new commits (was the whole
+  history twice, under the write lock). Not reached:
+  409, or force by admin: the old history is read
+  once to stop the checks at the first shared commit.
+- Memory (tasks 101-104): bench tests/memrun.py DIR
+  (synthetic repos big/wide/deep, RSS per request,
+  tracemalloc per cache). Archive cache (task 101):
+  LRU of ARCHIVES_MAX 8; a pushed-out Archive is not
+  closed (a reader may hold it): refcount closes it.
+  ~730 B per object while open.
+- Dashboard (task 102): index_page uses
+  vcsweb.repo_summary() (plain ZipFile, kept per
+  (mtime_ns, size), no tree, no commit list), not
+  the archive cache. Repo details (memo of the open
+  archive) keep RECENT (20) commits + the count.
+- Object lookup (task 103): vcsstore.has(zf) checks
+  zf.NameToInfo; Archive keeps no set of names (was
+  ~170 B per object) and a push builds none for the
+  stored objects. Only /info for old clients lists
+  them (object_names, per request).
+- Spool (task 104): SPOOL_BYTES 1 MB (was 8 MB):
+  64 connections x 2 spools <= 128 MB of RAM; larger
+  bodies and answers are written to a temp file.
+- Object index (task 105): vcsidx.IndexedZip, used
+  by the server archive cache: after zipfile reads
+  the directory, object entries become sorted
+  digests + arrays (~70 B per object, was ~590);
+  NameToInfo is a Mapping building a ZipInfo per
+  lookup (fields set on a fresh ZipInfo: same on
+  3.9 and 3.14). Peak while opening is unchanged.
+  deep (112k objects): 65.7 -> 7.4 MB.
+- History index (task 106): changes() reads each
+  commit and tree once (was commits 3x) and diffs
+  trees with items() ^ items(); vcsweb.repo_index
+  passes the previous HEAD's index as a base: a
+  fast-forward walks only the new commits (deep: 30 s
+  -> 0.03 s per pushed commit). A full build (first
+  page after a start, or rewritten history) still
+  reads every tree: deep 33 -> 30 s, zlib + json.
+- History index file (task 107, user choice): vcshidx
+  keeps REPO_CACHE_MAX (8) indexes in memory and
+  each one in <repo>.zip.idx (zlib JSON, commits
+  once + numbers per path; temp + rename, no fsync:
+  a cache). Not valid -> rebuilt; older HEAD that is
+  an ancestor -> new commits only. /repo/deep after
+  a restart 38 s -> 5.2 s (archive open 2.7 s,
+  details walk 1.8 s, index file 0.3 s).
+- Task 108: .zip.idx starts with a header line
+  'VCSIDX1 {head, count}'; the repo page takes the
+  commit count from it and walks only RECENT
+  commits, the dashboard reads the header alone.
+  IndexedZip parses the central directory itself
+  (struct, 1 MB blocks, no ZipInfo per entry);
+  zipfile 3.14 puts the zip64 end record offset in
+  _ECD_LOCATION, 3.9 the classic end record's
+  (checked with hasattr _handle_prepended_data).
+  Unusual archives (prefix data, HEAD entry, other
+  names, compressed or encrypted entries) take the
+  zipfile parse. Open of 'deep' 2.7 s -> 0.95 s,
+  peak 129 -> 65 MB; /repo/deep after a restart
+  5.2 -> 1.7 s, '/' 7.9 -> 3.1 s (4.6 s, no .idx).
+- Task 92: RWLock.write() checks _CLOSING and counts
+  the write in one 'with _ACTIVE'; drain_writes()
+  sets _CLOSING under it: a write either is refused
+  or is waited for.
+- Task 93: _LOCKS is a WeakValueDictionary: a repo
+  lock exists while a request holds it (the with-
+  block keeps a reference), so requested names do
+  not pile up; concurrent users still share it.
+- Task 94: vcsops.spooled(fill) makes the temp file
+  of fetch, GET objects and snapshot and closes it
+  if fill raises. _safe() answers BadZipFile with the
+  'archive is damaged' 500, no traceback; /repos
+  shows a damaged repo as head 'damaged'.
+- Task 95: pack_problem() refuses a pack whose entry
+  sizes exceed its body (a deflated entry, 413)
+  before reading it; a Budget of --max-unpacked MB
+  is charged by stream_ok while objects are checked
+  (413). --max-conn: process_request answers 503 at
+  once over the cap (TLS: closes, a handshake in the
+  accept thread would block it). Listen backlog 128
+  (default 5 reset bursts of 8 connections: the
+  test_parallel_pushes_keep_all flake on 3.9).
+- Task 96: Users stamps the file by (mtime_ns, size)
+  as Notifier does; a deleted file empties the table
+  (all 401); reload errors are printed once each.
+- Task 97: test_attr.ReplaceNt runs on Windows only;
+  test_fsync_policy checks the durable order per
+  platform: POSIX marker + os.sync + HEAD fsync,
+  no os.sync: an fsync per object. Full suite green
+  on macOS, Python 3.9 and 3.14.
+- Server memory review (2026-12-25), measured on
+  synthetic repos: big (10k files, 300 commits, 16.6k
+  objects), wide (50k files, 30 commits, 50.7k), deep
+  (2k files, 5000 commits, 112k). Idle server 27 MB;
+  after the first '/' request 195-200 MB: the dashboard
+  opens and caches every repo for good. Per repo
+  (tracemalloc): archive cache 12/37/81 MB (~730 B per
+  object: ZipInfo + NameToInfo + names set), details
+  memo 1.9/9.8/2.3 MB, history index 1.7/9.0/3.0 MB.
+  Peaks: fetch of all objects 272 MB (deep).
+  After 101-104: '/' 46 MB; archive 9.7/29.9/65.7 MB
+  (~590 B per object, the ZipFile directory itself).
+  After 105-108: '/' 45 MB, all three repos used
+  ~100 MB; archive 1.3/3.4/7.4 MB (~70 B/object).
+- Task 109: test_linear_time compares the best of 3
+  runs of a text and of one half its length (ratio
+  < 3: linear ~2, quadratic ~4) instead of a 5 s
+  wall limit; checked to fail on a quadratic stub.
+- Task 110: a job started with '&' by a script gets
+  SIGINT ignored, and Python keeps it ignored (this
+  broke test_ctrl_c_breaks_socket_wait in background
+  runs). vcssig reads SIGINT/SIGHUP ignored at import
+  and leaves them so; the test sets the default
+  handler itself. Full suite passes in background.
+- Task 111: Ctrl+C in the 0.2-0.5 s while a tool
+  loaded its modules raised KeyboardInterrupt from
+  an import (traceback). vcsstart.guard() right after
+  'from __future__' (only as __main__: tests import
+  vcs-cli) exits 130 with 'Cancelled.'; the server
+  calls loaded() to get Python's handler back. A
+  Ctrl+C after the work hit threading._shutdown via
+  _raise_once: vcssig.finished() ignores stop signals
+  once main() is over (cli, export). http.client,
+  urllib.request, concurrent.futures and difflib are
+  imported on use in the client: vcs --version 0.30
+  -> ~0.2 s. Left: the interpreter's own start.

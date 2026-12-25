@@ -1,3 +1,34 @@
+2026-12-25 [111] Ctrl+C at start or end of a tool: no traceback.
+2026-12-25 [110] SIGINT ignored at start stays ignored.
+2026-12-25 [109] Markdown speed test: relative, not wall time.
+2026-12-25 [97] Test suite green on macOS.
+2026-12-25 [96] Users file: reload on size too; delete revokes.
+2026-12-25 [95] Limits: unpacked data and connections.
+2026-12-25 [94] Damaged archive: clear 500; temp files closed.
+2026-12-25 [93] Repo locks kept only while held.
+2026-12-25 [92] Server stop waits for a write that just started.
+2026-12-25 [108] Commit count in .zip.idx; own ZIP index parse.
+2026-12-25 [107] History index kept on disk in <repo>.zip.idx.
+2026-12-25 [106] History index: one pass, incremental after push.
+2026-12-25 [105] Compact object index: ~70 B per object.
+2026-12-25 [104] Request/answer spool in RAM: 1 MB.
+2026-12-25 [103] Object lookup in the ZIP directory, no set.
+2026-12-25 [102] Dashboard reads repos without the archive cache.
+2026-12-25 [101] Archive cache: LRU of 8 open archives.
+2026-12-25 [91] Push check reads only the new commits.
+2026-12-25 [100] Version 0.4.0; install and upgrade steps fixed.
+2026-12-25 [99] reset --hard without a commit: the server HEAD.
+2026-12-25 [98] Force push over remote history: admin only.
+2026-12-25 [90] Push: a commit tree must be a tree object.
+2026-12-25 [89] TLS handshake in the request thread, 30 s limit.
+2026-12-25 [88] Repo lock/cache keys fold case on macOS too.
+2026-12-25 [87] Server error: plain reason line, detail in body.
+2026-12-23 [86] Server push notifications to ntfy (--notify).
+2026-12-22 [85] Progress bar for long client operations.
+2026-12-22 [84] Web UI login: user name and token (Basic).
+2026-12-22 [82] Damaged .myvcs is reported; init repairs it.
+2026-12-22 [83] Clone token documented; 401 errors give a hint.
+2026-12-22 Repository moved to developers.com.ua:42000.
 2026-12-20 Project paused; see docs/CONTINUE.TXT.
 2026-12-20 [81] Server default port 42000.
 2026-12-19 Project paused; see docs/CONTINUE.TXT.

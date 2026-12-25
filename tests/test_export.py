@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 
+import srvutil  # noqa: E402,F401  (no VCS_PROGRESS)
 import vcsstore  # noqa: E402
 from test_web import Repo  # noqa: E402
 from vcs_export import ExportError, export  # noqa: E402

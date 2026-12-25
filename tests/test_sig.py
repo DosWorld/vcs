@@ -57,6 +57,12 @@ class Interruptible(unittest.TestCase):
             vcssig.interruptible(lambda: 1 / 0)
 
     def test_ctrl_c_breaks_socket_wait(self):
+        """Task 110: the default Ctrl+C handler is set
+        here; a run started with '&' by a script inherits
+        SIGINT ignored."""
+        old = signal.signal(signal.SIGINT,
+                            signal.default_int_handler)
+        self.addCleanup(signal.signal, signal.SIGINT, old)
         port, _ = hanging_server()
 
         def wait():
@@ -88,6 +94,25 @@ class Signals(unittest.TestCase):
         self.assertEqual(r.stdout.split(),
                          ["SIGTERM", str(128 + signal.SIGTERM),
                           "ignored"], r.stderr)
+
+    def test_ignored_at_start_kept(self):
+        """Task 110: SIGINT ignored by the parent stays
+        ignored; SIGTERM still stops."""
+        code = ("import signal, vcssig\n"
+                "vcssig.raise_on_stop()\n"
+                "print(signal.getsignal(signal.SIGINT) is "
+                "signal.SIG_IGN, signal.SIGINT in "
+                "vcssig.stop_signals(), signal.SIGTERM in "
+                "vcssig.stop_signals())\n")
+        cases = ((signal.SIG_DFL, "False True True"),
+                 (signal.SIG_IGN, "True False True"))
+        for start, want in cases[:1 if WIN else 2]:
+            r = subprocess.run(
+                [sys.executable, "-c", code], env=child_env(),
+                capture_output=True, text=True, timeout=30,
+                preexec_fn=None if WIN else (
+                    lambda: signal.signal(signal.SIGINT, start)))
+            self.assertEqual(r.stdout.strip(), want, r.stderr)
 
     def test_describe(self):
         self.assertEqual(vcssig.describe(KeyboardInterrupt()),

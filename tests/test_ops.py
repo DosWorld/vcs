@@ -3,9 +3,9 @@ Tests of vcsops: RWLock, the archive cache (archive,
 drop, memo) and negotiate().
 Run: python -m unittest discover -s tests
 """
+import gc
 import hashlib
 import json
-import os
 import sys
 import tempfile
 import threading
@@ -98,8 +98,33 @@ class Cache(unittest.TestCase):
         vcsstore.append(self.path, [(sha, raw)], self.c)
         b = vcsops.archive(self.path)
         self.assertIsNot(b, a)
-        self.assertIn(sha, b.names)
+        self.assertTrue(b.has(sha))
         self.assertIsNone(a.zf.fp)  # closed by drop
+
+    def test_lru_bound(self):
+        """Task 101: at most ARCHIVES_MAX stay open; one
+        pushed out still works for its holder, then
+        closes when released."""
+        paths = []
+        for i in range(vcsops.ARCHIVES_MAX + 12):
+            p = self.path.with_name(f"r{i}.zip")
+            p.write_bytes(self.path.read_bytes())
+            paths.append(p)
+        first = vcsops.archive(paths[0])
+        for p in paths[1:]:
+            vcsops.archive(p)
+        self.assertEqual(len(vcsops._ARCHIVES),
+                         vcsops.ARCHIVES_MAX)
+        self.assertNotIn(vcsops.name_key(paths[0]),
+                         vcsops._ARCHIVES)
+        self.assertEqual(vcsstore.read_head(first.zf), self.c)
+        self.assertTrue(first.zf.read("objects/" + self.c))
+        raw = first.zf._raw
+        del first
+        gc.collect()
+        self.assertTrue(raw.closed)
+        for p in paths:
+            vcsops.drop(p)
 
     def test_missing_and_corrupt(self):
         self.assertIsNone(vcsops.archive(self.path.with_name("x")))
@@ -163,6 +188,71 @@ class CheckPush(unittest.TestCase):
             self.assertIn(why, msg)
 
 
+class PushWalk(unittest.TestCase):
+    """Task 91: a fast-forward push reads only the new
+    commits, not the whole history."""
+
+    def setUp(self):
+        self.objs, self.reads = {}, []
+        blob = self.put(b"x")
+        self.tree = self.put(json.dumps({"a": blob}).encode())
+        head = ""
+        for i in range(2000):
+            head = self.commit(head, f"c{i}")
+        self.old = head
+
+    def put(self, data: bytes) -> str:
+        sha = hashlib.sha256(data).hexdigest()
+        self.objs[sha] = zlib.compress(data)
+        return sha
+
+    def commit(self, parent: str, msg: str) -> str:
+        return self.put(json.dumps({
+            "tree": self.tree, "parent": parent, "author": "u",
+            "message": msg, "timestamp": ""}).encode())
+
+    def get(self, sha):
+        self.reads.append(sha)
+        return self.objs.get(sha)
+
+    def check(self, new, force=False, role="write"):
+        self.reads.clear()
+        return vcsops.check_push(
+            self.get, self.objs.__contains__, new, self.old,
+            force, ("u", role))
+
+    def test_fast_forward_reads_new_commits(self):
+        new = self.commit(self.commit(self.old, "n1"), "n2")
+        self.assertIsNone(self.check(new))
+        self.assertLess(len(self.reads), 20)
+
+    def test_not_fast_forward(self):
+        other = self.commit("", "other")
+        self.assertEqual(self.check(other)[0], 409)
+        self.assertEqual(self.check(other, True)[0], 403)
+        self.assertIsNone(self.check(other, True, "admin"))
+
+    def test_new_commits_are_checked(self):
+        mid = self.commit(self.old, "n1")
+        bad = self.put(json.dumps({
+            "tree": self.tree, "parent": mid, "author": "x",
+            "message": "m", "timestamp": ""}).encode())
+        status, msg = self.check(bad)
+        self.assertEqual(status, 403)
+        self.assertIn("author", msg)
+
+
+class Spool(unittest.TestCase):
+    def test_spool_spills_to_disk(self):
+        """Task 104: a body or answer over SPOOL_BYTES
+        (1 MB) is not kept in RAM."""
+        self.assertLessEqual(vcsops.SPOOL_BYTES, 1 << 20)
+        with tempfile.SpooledTemporaryFile(
+                vcsops.SPOOL_BYTES) as f:
+            f.write(b"x" * (vcsops.SPOOL_BYTES + 1))
+            self.assertTrue(f._rolled)
+
+
 class Shutdown(unittest.TestCase):
     def tearDown(self):
         vcsops._CLOSING.clear()
@@ -183,6 +273,76 @@ class Shutdown(unittest.TestCase):
         with self.assertRaises(vcsops.ShuttingDown):
             with lock.write():
                 pass
+        self.assertEqual(vcsops.active_writes(), 0)
+
+    def test_drain_races_new_writes(self):
+        """Task 92: a write that has passed the closing
+        check is waited for by drain_writes()."""
+        checked, late = threading.Event(), []
+        drained = threading.Event()
+        real = vcsops._CLOSING
+
+        class Slow:
+            """The closing flag; its check pauses in the
+            window between the check and the count."""
+
+            def is_set(self):
+                value = real.is_set()
+                if threading.current_thread() is writer:
+                    checked.set()
+                    time.sleep(0.2)
+                return value
+
+            def set(self):
+                real.set()
+
+            def clear(self):
+                real.clear()
+        vcsops._CLOSING = Slow()
+        self.addCleanup(setattr, vcsops, "_CLOSING", real)
+
+        def write():
+            with vcsops.RWLock().write():
+                late.append(drained.is_set())
+        writer = threading.Thread(target=write, daemon=True)
+        writer.start()
+        checked.wait()
+        vcsops.drain_writes()
+        drained.set()
+        writer.join()
+        self.assertEqual(late, [False])
+        self.assertEqual(vcsops.active_writes(), 0)
+
+
+class Locks(unittest.TestCase):
+    def test_unused_names_leave_no_entry(self):
+        """Task 93."""
+        for i in range(10000):
+            with vcsops.repo_lock(f"absent{i}").read():
+                pass
+        self.assertEqual(
+            [k for k in vcsops._LOCKS if k.startswith("absent")],
+            [])
+
+    def test_held_lock_is_shared(self):
+        inside, release = threading.Event(), threading.Event()
+        got = []
+
+        def hold():
+            lock = vcsops.repo_lock("shared")
+            got.append(lock)
+            with lock.write():
+                inside.set()
+                release.wait()
+        t = threading.Thread(target=hold, daemon=True)
+        t.start()
+        inside.wait()
+        got.append(vcsops.repo_lock("shared"))
+        release.set()
+        t.join()
+        self.assertIs(got[0], got[1])
+        with got[1].write():  # free again: not deadlocked
+            pass
 
 
 class Names(unittest.TestCase):
@@ -194,7 +354,8 @@ class Names(unittest.TestCase):
         self.assertTrue(is_safe_repo_name("repos2"))
         same = vcsops.repo_lock("CaseRepo") is \
             vcsops.repo_lock("caserepo")
-        self.assertEqual(same, os.name == "nt")
+        from vcsvalid import CASE_INSENSITIVE
+        self.assertEqual(same, CASE_INSENSITIVE)
 
 
 if __name__ == "__main__":

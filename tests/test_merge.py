@@ -165,6 +165,39 @@ class Auth(unittest.TestCase):
             with self.assertRaises(ValueError):
                 Users(p)
 
+    def test_reload_stamp_and_delete(self):
+        """Task 96: an edit with the same mtime second (a
+        new size) reloads; a deleted file refuses all
+        tokens and is reported once; a broken file keeps
+        the old table."""
+        import io
+        import os
+        tok, digest = gen_token()
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "users.json"
+            p.write_text(json.dumps({"alice": {
+                "token_sha256": digest, "role": "read"}}))
+            st = p.stat()
+            u = Users(p)
+            p.write_text(json.dumps({"alice": {
+                "token_sha256": digest, "role": "admin"}}))
+            os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+            self.assertEqual(u.lookup(tok), ("alice", "admin"))
+            out = io.StringIO()
+            with mock.patch("sys.stdout", out):
+                p.write_text("{broken")
+                self.assertEqual(u.lookup(tok), ("alice", "admin"))
+                self.assertEqual(u.lookup(tok), ("alice", "admin"))
+                p.unlink()
+                self.assertIsNone(u.lookup(tok))
+                self.assertIsNone(u.lookup(tok))
+            lines = out.getvalue().splitlines()
+            self.assertEqual(len(lines), 2, lines)
+            self.assertIn("missing", lines[1])
+            p.write_text(json.dumps({"alice": {
+                "token_sha256": digest, "role": "write"}}))
+            self.assertEqual(u.lookup(tok), ("alice", "write"))
+
     def test_open_mode(self):
         self.assertEqual(Users().lookup(""), ("", "admin"))
 

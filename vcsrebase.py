@@ -57,8 +57,10 @@ def rebase_start(local: str, upstream: str) -> None:
     if mine is None:
         print("Error: local and remote histories have no "
               "common commit.\n"
-              "Use 'vcs reset --hard <commit>' after pull "
-              "or 'vcs push --force'.")
+              "'vcs reset --hard' switches to the server "
+              f"HEAD {upstream[:8]} (local commits and "
+              "changes are dropped); an admin can keep the "
+              "local history with 'vcs push --force'.")
         sys.exit(1)
     if not mine:  # remote history rewritten by 'gc N'
         materialize(commit_tree(upstream), upstream)

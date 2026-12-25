@@ -6,7 +6,12 @@
 # (c) 2026 Viacheslav Komenda
 from __future__ import annotations
 
+if __name__ == "__main__":  # Ctrl+C while modules load
+    import vcsstart
+    vcsstart.guard()
+
 import argparse
+import base64
 import html
 import json
 import shutil
@@ -21,23 +26,30 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
+import vcsntfy
 import vcssig
 import vcsstore
 import vcsweb
 from vcsauth import Users, gen_token, role_ok
-from vcsvalid import SharedZip, is_safe_repo_name, is_sha
+from vcsvalid import (Budget, SharedZip, TooLarge,
+                      is_safe_repo_name, is_sha)
 import vcsops
 from vcsops import (SPOOL_BYTES, archive, check_push,
                     collect_garbage, drop, entry_ok,
-                    negotiate, open_repo, repo_lock)
+                    negotiate, open_repo, pack_problem,
+                    repo_lock, spooled)
 
 MAX_BODY_BYTES = 4 << 30  # --max-body; spooled to disk
 JSON_MAX = 64 << 20  # negotiation, fetch and gc requests
+MAX_UNPACKED = 16 << 30  # --max-unpacked, per request
+MAX_CONN = 64  # --max-conn: connections served at once
+HANDSHAKE_TIMEOUT = 30  # seconds for a TLS handshake
 
 DEFAULT_PORT = 42000
 STORAGE_DIR = Path("server_storage")
 MANUAL_PATH = Path("MANUAL.md")
 USERS = Users()
+NOTIFY = vcsntfy.Notifier()
 AUTHOR_CHECK = True
 PUBLIC_UI = False
 SCHEME = "http"
@@ -73,11 +85,48 @@ def get_local_ip() -> str:
 class GracefulThreadingHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 128  # listen backlog
+    BUSY = (b"HTTP/1.0 503 Service Unavailable\r\n"
+            b"Content-Type: text/plain; charset=utf-8\r\n"
+            b"Content-Length: 22\r\nConnection: close\r\n"
+            b"\r\nToo many connections.\n")
+
+    def __init__(self, *args, **kw):
+        self._conns = 0
+        self._conns_lock = threading.Lock()
+        super().__init__(*args, **kw)
+
+    def process_request(self, request, client_address):
+        """A thread per connection, MAX_CONN at most; over
+        it a plain 503 at once (TLS: closed, no handshake
+        in this thread)."""
+        with self._conns_lock:
+            busy = self._conns >= MAX_CONN
+            self._conns += not busy
+        if not busy:
+            return super().process_request(request,
+                                           client_address)
+        if not isinstance(request, ssl.SSLSocket):
+            try:
+                request.settimeout(1)
+                request.sendall(self.BUSY)
+            except OSError:
+                pass
+        self.shutdown_request(request)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request,
+                                           client_address)
+        finally:
+            with self._conns_lock:
+                self._conns -= 1
 
     def handle_error(self, request, client_address):
         exc = sys.exc_info()[1]
-        if isinstance(exc, (BrokenPipeError, ConnectionResetError, KeyboardInterrupt)):
-            return
+        if isinstance(exc, (ConnectionError, ssl.SSLError,
+                            socket.timeout, KeyboardInterrupt)):
+            return  # a client gone or failed TLS
         print(f"Error handling request from {client_address}:", file=sys.stderr)
         traceback.print_exc()
 
@@ -85,6 +134,20 @@ class GracefulThreadingHTTPServer(ThreadingHTTPServer):
 POST_ROLES = {"push": "write", "objects": "write",
               "missing": "write", "fetch": "read",
               "since": "read", "gc": "admin"}
+# sent with a 401 of a web page: the browser asks to log in
+CHALLENGE = 'Basic realm="vcs", charset="UTF-8"'
+
+
+def basic_credentials(value: str) -> tuple[str, str]:
+    """(name, token) of a Basic header value, or ("", "")
+    if it is malformed."""
+    try:
+        text = base64.b64decode(value, validate=True) \
+            .decode("utf-8")
+    except ValueError:
+        return "", ""
+    name, sep, token = text.partition(":")
+    return (name, token) if sep else ("", "")
 
 
 class ZipRepoHandler(BaseHTTPRequestHandler):
@@ -93,11 +156,60 @@ class ZipRepoHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
 
-    def _auth(self, need: str) -> tuple[str, str] | None:
-        """Return (user, role) or send 401/403 and None."""
-        hdr = self.headers.get("Authorization", "")
-        token = hdr[7:] if hdr.startswith("Bearer ") else ""
+    def setup(self):
+        """TLS handshake here, in the request thread and
+        bounded: in accept() of the main thread a silent
+        client would stop the whole server."""
+        if isinstance(self.request, ssl.SSLSocket):
+            self.request.settimeout(HANDSHAKE_TIMEOUT)
+            self.request.do_handshake()
+        super().setup()
+
+    _challenge = False  # a 401 asks the browser to log in
+
+    def send_response(self, code, message=None):
+        super().send_response(code, message)
+        if code == 401 and self._challenge:
+            self.send_header("WWW-Authenticate", CHALLENGE)
+
+    def send_error(self, code, message=None, explain=None):
+        """Error answer. The status line has only the
+        standard reason: user text there could carry CR/LF
+        (a forged header) or non-Latin-1 (UnicodeError).
+        The detail is a text/plain UTF-8 body."""
+        text = message or explain or \
+            self.responses.get(code, ("Error",))[0]
+        body = f"{text}\n".encode("utf-8", "replace")
+        self.close_connection = True
+        self.send_response(code)
+        self.send_header("Content-Type",
+                         "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        if getattr(self, "command", "") != "HEAD":
+            self.wfile.write(body)
+
+    def _auth(self, need: str,
+              ui: bool = False) -> tuple[str, str] | None:
+        """Return (user, role) or send 401/403 and None.
+        ui: a web page, which also takes Basic (user name,
+        token as password). The API takes Bearer only: a
+        browser would send cached Basic credentials with a
+        forged cross-site POST."""
+        self._challenge = ui
+        scheme, _, value = self.headers.get(
+            "Authorization", "").partition(" ")
+        scheme, value = scheme.lower(), value.strip()
+        name, token = None, ""
+        if scheme == "bearer":
+            token = value
+        elif scheme == "basic" and ui:
+            name, token = basic_credentials(value)
         user = USERS.lookup(token)
+        if user is not None and name is not None \
+                and not USERS.open_mode and name != user[0]:
+            user = None
         if user is None:
             self.send_error(
                 401, "Unauthorized: invalid or missing token")
@@ -127,14 +239,25 @@ class ZipRepoHandler(BaseHTTPRequestHandler):
         self._spool = spool  # closed by do_POST
         return spool
 
-    def _push(self, repo_name, zip_path, z_in, force, user,
-              objects_only=False):
-        """Validate an incoming pack (by blocks) and append
-        it. objects_only: store objects, keep HEAD (big
-        pushes come in several packs, HEAD in the last)."""
+    def _push(self, repo_name, zip_path, z_in, size, force,
+              user, objects_only=False):
+        """Validate an incoming pack of size bytes (by
+        blocks) and append it. objects_only: store objects,
+        keep HEAD (big pushes come in several packs, HEAD
+        in the last)."""
+        problem = pack_problem(z_in, size)
+        if problem:
+            self.send_error(413, problem)
+            return
         incoming = vcsstore.object_names(z_in)
-        bad = next((h for h in incoming
-                    if not entry_ok(z_in, h)), None)
+        spend = Budget(MAX_UNPACKED)
+        try:
+            bad = next((h for h in incoming
+                        if not entry_ok(z_in, h, spend)), None)
+        except TooLarge:
+            self.send_error(413, "Objects unpack to more than "
+                            f"{MAX_UNPACKED >> 20} MB")
+            return
         if bad is not None:
             self.send_error(400, "Invalid object "
                             f"'{bad[:64]}': bad name or hash")
@@ -147,8 +270,7 @@ class ZipRepoHandler(BaseHTTPRequestHandler):
             .strip() if info else ""
         with repo_lock(repo_name).write(), \
                 open_repo(zip_path) as z_old:
-            existing = vcsstore.object_names(z_old) \
-                if z_old else set()
+            stored = vcsstore.has(z_old)
             old_head = vcsstore.read_head(z_old) \
                 if z_old else ""
 
@@ -164,19 +286,24 @@ class ZipRepoHandler(BaseHTTPRequestHandler):
                 new_head = old_head
             else:
                 err = check_push(
-                    get, lambda h: h in incoming or h in existing,
+                    get, lambda h: h in incoming or stored(h),
                     new_head, old_head, force, user,
                     AUTHOR_CHECK)
                 if err:
                     self.send_error(*err)
                     return
-            fresh = sorted(incoming - existing)
+            fresh = sorted(h for h in incoming
+                           if not stored(h))
+            note = None if new_head == old_head else \
+                NOTIFY.prepare(get, repo_name, user[0],
+                               new_head, old_head, force)
             drop(zip_path)  # release before appending
             if fresh or new_head != old_head:
                 vcsstore.append(
                     zip_path,
                     ((h, (z_in, vcsstore.PREFIX + h))
                      for h in fresh), new_head)
+        NOTIFY.send(note)  # after a successful append
         self._send_json({"uploaded": len(fresh),
                          "head": new_head})
 
@@ -250,6 +377,8 @@ class ZipRepoHandler(BaseHTTPRequestHandler):
             pass
         except vcsops.ShuttingDown:
             self.send_error(503, "Server is shutting down")
+        except zipfile.BadZipFile:  # an archive read failed
+            self._damaged()
         except Exception as e:
             traceback.print_exc()
             try:
@@ -260,10 +389,11 @@ class ZipRepoHandler(BaseHTTPRequestHandler):
             if self._spool is not None:
                 self._spool.close()
 
-    def _damaged(self, repo_name: str) -> None:
-        self.send_error(500, f"Repository archive "
-                        f"'{repo_name}.zip' is damaged; the "
-                        "administrator must restore it.")
+    def _damaged(self, repo_name: str = "") -> None:
+        name = f" '{repo_name}.zip'" if repo_name else ""
+        self.send_error(500, f"Repository archive{name} is "
+                        "damaged; the administrator must "
+                        "restore it.")
 
     def do_GET(self):
         self._safe(self._handle_get)
@@ -276,12 +406,6 @@ class ZipRepoHandler(BaseHTTPRequestHandler):
         parts = [unquote(p) for p in parsed.path.strip("/").split("/") if p]
         query = parse_qs(parsed.query)
         host_header = self.headers.get("Host") or f"{get_local_ip()}:{self.server.server_address[1]}"
-
-        public = (parts == []) or (parts == ["manual"]) or (
-            PUBLIC_UI and parts and parts[0] in ("repo", "blob", "snapshot", "history", "commit")
-        )
-        if not public and self._auth("read") is None:
-            return
 
         base = f"{SCHEME}://{host_header}"
         repo = parts[1] if len(parts) > 1 else ""
@@ -299,7 +423,14 @@ class ZipRepoHandler(BaseHTTPRequestHandler):
         }
         key = (parts[0],) if len(parts) == 1 else \
             ("",) if not parts else (parts[0], len(parts))
-        if key in pages or key == ("snapshot", 2):
+        public = key in (("",), ("manual",))
+        ui = not public and (
+            key in pages or key == ("snapshot", 2))
+        if not (public or PUBLIC_UI and ui) \
+                and self._auth("read", ui) is None:
+            return
+
+        if public or ui:
             if repo and not is_safe_repo_name(repo):
                 self.send_error(400, "Invalid repository name")
                 return
@@ -320,11 +451,12 @@ class ZipRepoHandler(BaseHTTPRequestHandler):
                 if not self._validate_repo(repo_name):
                     continue
                 with repo_lock(repo_name).read():
-                    head = ""
-                    if zipfile.is_zipfile(zpath):
-                        with open_repo(zpath) as zf:
-                            head = vcsstore.read_head(zf)
-                repos.append({"name": repo_name, "head": head[:8] if head else "empty"})
+                    try:
+                        arc = archive(zpath)  # None: deleted
+                        head = arc and arc.head[:8] or "empty"
+                    except zipfile.BadZipFile:
+                        head = "damaged"
+                repos.append({"name": repo_name, "head": head})
             self._send_json({"repos": repos})
             return
 
@@ -346,22 +478,23 @@ class ZipRepoHandler(BaseHTTPRequestHandler):
                 arc = archive(zip_path)
                 info = {"head": arc.head}
                 if query.get("objects") != ["0"]:  # old clients
-                    info["objects"] = sorted(arc.names)
+                    info["objects"] = sorted(
+                        vcsstore.object_names(arc.zf))
             self._send_json(info)
 
         elif parts[1] == "objects" and len(parts) == 3 and is_sha(parts[2]):
             arc_name = f"objects/{parts[2]}"
-            spool = tempfile.SpooledTemporaryFile(SPOOL_BYTES)
-            with repo_lock(repo_name).read():  # copy, then
-                arc = archive(zip_path) \
-                    if zipfile.is_zipfile(zip_path) else None
-                found = arc is not None and \
-                    arc_name in arc.zf.NameToInfo
-                if found:
+
+            def fill(spool):  # copy, then send without the lock
+                with repo_lock(repo_name).read():
+                    arc = archive(zip_path)
+                    if arc is None or \
+                            arc_name not in arc.zf.NameToInfo:
+                        return False
                     with arc.zf.open(arc_name) as f:
                         shutil.copyfileobj(f, spool, 1 << 20)
-            if not found:  # send without the lock
-                spool.close()
+            spool = spooled(fill)
+            if spool is None:
                 self.send_error(404, "Object not found")
                 return
             self._send_file(spool, ctype="application/octet-stream")
@@ -410,7 +543,7 @@ class ZipRepoHandler(BaseHTTPRequestHandler):
             try:
                 with SharedZip(body) as z_in:
                     self._push(repo_name, zip_path, z_in,
-                               force, user,
+                               length, force, user,
                                parts[1] == "objects")
             except zipfile.BadZipFile:
                 with repo_lock(repo_name).read():
@@ -437,17 +570,17 @@ class ZipRepoHandler(BaseHTTPRequestHandler):
             wanted = self._str_list(payload, "objects")
             if wanted is None:
                 return
-            spool = tempfile.SpooledTemporaryFile(SPOOL_BYTES)
-            with repo_lock(repo_name).read(), \
-                    zipfile.ZipFile(spool, "w") as z_out:
-                arc = archive(zip_path)
-                names = arc.names if arc else set()
-                z_in = arc.zf if arc else None
-                for obj in dict.fromkeys(wanted):  # no repeats
-                    if obj in names:
-                        vcsstore.put(z_out, obj, (
-                            z_in, vcsstore.PREFIX + obj))
-            self._send_file(spool)
+            def fill(spool):
+                with repo_lock(repo_name).read(), \
+                        zipfile.ZipFile(spool, "w") as z_out:
+                    arc = archive(zip_path)
+                    z_in = arc.zf if arc else None
+                    stored = vcsstore.has(z_in)
+                    for obj in dict.fromkeys(wanted):  # no repeats
+                        if stored(obj):
+                            vcsstore.put(z_out, obj, (
+                                z_in, vcsstore.PREFIX + obj))
+            self._send_file(spooled(fill))
 
         elif parts[1] == "gc":
             payload = self._json_body(body.read())
@@ -466,6 +599,7 @@ class ZipRepoHandler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    vcsstart.loaded()
     parser = argparse.ArgumentParser(prog="vcs-server", description="Multi-repository ZIP server for vcs")
     parser.add_argument("-p", "--port", type=int, default=DEFAULT_PORT, help=f"Port to listen on (default: {DEFAULT_PORT})")
     parser.add_argument("-s", "--storage", type=Path, default=Path.cwd() / "server_storage", help="Directory for .zip files")
@@ -487,6 +621,17 @@ if __name__ == "__main__":
         "--max-body", type=int, default=MAX_BODY_BYTES >> 20,
         help="Largest request body in MB (default: 4096); "
              "bodies are spooled to a temp file")
+    parser.add_argument(
+        "--max-unpacked", type=int, default=MAX_UNPACKED >> 20,
+        help="Most data in MB the objects of one push may "
+             "unpack to (default: 16384)")
+    parser.add_argument(
+        "--max-conn", type=int, default=MAX_CONN,
+        help="Connections served at once; more get 503 "
+             "(default: 64)")
+    parser.add_argument(
+        "--notify", type=Path, default=None,
+        help="Push notifications settings (JSON, ntfy)")
     parser.add_argument("--cert", type=str, default="", help="TLS certificate file (PEM)")
     parser.add_argument("--key", type=str, default="", help="TLS private key file (PEM)")
     args = parser.parse_args()
@@ -510,7 +655,11 @@ if __name__ == "__main__":
         sys.exit(f"Error: cannot load users file: {e}")
     AUTHOR_CHECK = not args.no_author_check
     MAX_BODY_BYTES = args.max_body << 20
+    MAX_UNPACKED = args.max_unpacked << 20
+    MAX_CONN = max(1, args.max_conn)
     PUBLIC_UI = args.public_ui
+    if args.notify:
+        NOTIFY = vcsntfy.Notifier(args.notify.resolve())
 
     local_ip = get_local_ip()
     server = GracefulThreadingHTTPServer((args.bind, args.port), ZipRepoHandler)
@@ -519,7 +668,9 @@ if __name__ == "__main__":
     if args.cert and args.key:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.load_cert_chain(certfile=args.cert, keyfile=args.key)
-        server.socket = ctx.wrap_socket(server.socket, server_side=True)
+        server.socket = ctx.wrap_socket(
+            server.socket, server_side=True,
+            do_handshake_on_connect=False)  # see setup()
         scheme = "https"
     SCHEME = scheme
 
@@ -548,7 +699,11 @@ if __name__ == "__main__":
         print("API Authentication: ENABLED (Bearer token required)")
         if args.users:
             print(f"Users file: {args.users}")
-        print(f"Web UI: {'PUBLIC (--public-ui)' if PUBLIC_UI else 'PROTECTED (token required)'}")
+        ui_access = "PUBLIC (--public-ui)" if PUBLIC_UI \
+            else "PROTECTED (login: user name + token)"
+        print(f"Web UI: {ui_access}")
+    if args.notify:
+        print(f"Notifications: ntfy {NOTIFY.status()}")
     if scheme == "https":
         print(f"TLS: ENABLED ({args.cert})")
     print("Press Ctrl+C" + (" or Esc" if esc else "")

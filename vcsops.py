@@ -17,15 +17,20 @@ import hashlib
 import itertools
 import json
 import os
+import tempfile
 import threading
+import weakref
 import zipfile
 import zlib
+from collections import OrderedDict
 from pathlib import Path
 
 import vcsstore
-from vcshist import history, load_commit, load_tree
+from vcsidx import IndexedZip
+from vcshist import history, load_commit, load_tree, read_tree
 from vcspack import objects_since
-from vcsvalid import SharedZip, stream_ok, tree_problem
+from vcsvalid import (CASE_INSENSITIVE, stream_ok,
+                      tree_problem)
 
 
 def collect_garbage(zip_path: Path, keep_last: int = 0
@@ -103,9 +108,9 @@ class RWLock:
 
     @contextlib.contextmanager
     def write(self):
-        if _CLOSING.is_set():
-            raise ShuttingDown("server is shutting down")
-        with _ACTIVE:
+        with _ACTIVE:  # one step: drain_writes sees it
+            if _CLOSING.is_set():
+                raise ShuttingDown("server is shutting down")
             _ACTIVE.writes += 1
         try:
             with self._write():
@@ -144,8 +149,8 @@ def drain_writes() -> None:
     """Refuse new writes; wait until running ones end
     (server threads are daemons: exit would kill them
     in the middle of an append)."""
-    _CLOSING.set()
     with _ACTIVE:
+        _CLOSING.set()
         while _ACTIVE.writes:
             _ACTIVE.wait(0.5)  # signal handlers run between
 
@@ -155,33 +160,59 @@ def active_writes() -> int:
         return _ACTIVE.writes
 
 
-_LOCKS: dict[str, RWLock] = {}
+_LOCKS: weakref.WeakValueDictionary[str, RWLock] = \
+    weakref.WeakValueDictionary()  # held locks only
 _LOCKS_LOCK = threading.Lock()
-SPOOL_BYTES = 8 << 20  # larger responses spill to disk
+SPOOL_BYTES = 1 << 20  # request bodies and answers
+# above it go to a temp file: RAM per connection stays
+# bounded (two spools at most)
 
 
-def _key(name) -> str:
+def spooled(fill):
+    """A spooled temp file filled by fill(spool), closed
+    if fill raises; None (closed) if fill returns False.
+    The caller sends and closes it."""
+    spool = tempfile.SpooledTemporaryFile(SPOOL_BYTES)
+    try:
+        if fill(spool) is False:
+            spool.close()
+            return None
+    except BaseException:
+        spool.close()
+        raise
+    return spool
+
+
+def name_key(name) -> str:
     """One key per file: 'Foo' and 'foo' are the same
-    file on Windows (normcase folds case there only)."""
-    return os.path.normcase(str(name))
+    file on Windows and macOS (normcase folds case on
+    Windows only)."""
+    key = os.path.normcase(str(name))
+    return key.lower() if CASE_INSENSITIVE else key
 
 
 def repo_lock(name: str) -> RWLock:
     """The lock of a repo: readers share it; push and gc
-    take .write()."""
+    take .write(). It is kept while someone holds a
+    reference (a with-block on it does), so names of
+    finished requests leave no entry."""
+    key = name_key(name)
     with _LOCKS_LOCK:
-        return _LOCKS.setdefault(_key(name), RWLock())
+        lock = _LOCKS.get(key)
+        if lock is None:
+            lock = _LOCKS[key] = RWLock()
+        return lock
 
 
 class Archive:
-    """An open repo ZIP with its object names, HEAD and
-    values computed from it (memo). Shared by reader
-    threads (SharedZip)."""
+    """An open repo ZIP with its HEAD and values
+    computed from it (memo). Shared by reader threads
+    (IndexedZip); has(sha) looks objects up."""
 
     def __init__(self, path: Path):
-        self.zf = SharedZip(path)
+        self.zf = IndexedZip(path)
         try:
-            self.names = vcsstore.object_names(self.zf)
+            self.has = vcsstore.has(self.zf)
             self.head = vcsstore.read_head(self.zf)
         except BaseException:
             self.zf.close()
@@ -189,26 +220,35 @@ class Archive:
         self.memo: dict = {}
 
 
-_ARCHIVES: dict[str, tuple[tuple, Archive]] = {}
+ARCHIVES_MAX = 8  # archives kept open (LRU)
+_ARCHIVES: OrderedDict[str, tuple[tuple, Archive]] = \
+    OrderedDict()
 _ARCHIVES_LOCK = threading.Lock()
 
 
 def archive(path: Path) -> Archive | None:
     """Cached Archive of path, reopened when its mtime or
     size changes; None if absent. Raises BadZipFile.
-    Call under the repo lock (read or write)."""
+    Call under the repo lock (read or write). At most
+    ARCHIVES_MAX stay cached; one pushed out is not
+    closed here (a reader may still use it): it closes
+    when its last reference goes."""
     try:
         st = path.stat()
     except FileNotFoundError:
         return None
-    stamp = (st.st_mtime_ns, st.st_size)
+    stamp, key = (st.st_mtime_ns, st.st_size), name_key(path)
     with _ARCHIVES_LOCK:
-        entry = _ARCHIVES.get(_key(path))
-    if entry and entry[0] == stamp:
-        return entry[1]
+        entry = _ARCHIVES.get(key)
+        if entry and entry[0] == stamp:
+            _ARCHIVES.move_to_end(key)
+            return entry[1]
     arc = Archive(path)
     with _ARCHIVES_LOCK:
-        _ARCHIVES[_key(path)] = (stamp, arc)
+        _ARCHIVES[key] = (stamp, arc)
+        _ARCHIVES.move_to_end(key)
+        while len(_ARCHIVES) > ARCHIVES_MAX:
+            _ARCHIVES.popitem(last=False)
     return arc
 
 
@@ -217,7 +257,7 @@ def drop(path: Path) -> None:
     (Windows cannot replace an open file). Call under
     the repo write lock."""
     with _ARCHIVES_LOCK:
-        entry = _ARCHIVES.pop(_key(path), None)
+        entry = _ARCHIVES.pop(name_key(path), None)
     if entry:
         entry[1].zf.close()
 
@@ -249,11 +289,11 @@ def negotiate(arc: Archive | None, op: str,
     """missing: which of names the repo lacks. since:
     objects of the commits from payload["head"] back to
     the first one in names (the client's commits)."""
-    stored = arc.names if arc else set()
     zf = arc.zf if arc else None
+    stored = vcsstore.has(zf)
     if op == "missing":
         return {"missing": [n for n in names
-                            if n not in stored]}
+                            if not stored(n)]}
     head = payload.get("head", "")
     if not zf or not isinstance(head, str):
         return {"objects": []}
@@ -261,13 +301,70 @@ def negotiate(arc: Archive | None, op: str,
     objs, _ = objects_since(
         lambda s: load_commit(get, s),
         lambda s: load_tree(get, s), head, set(names))
-    return {"objects": sorted(objs & stored)}
+    return {"objects": sorted(filter(stored, objs))}
 
 
-def entry_ok(z_in: zipfile.ZipFile, sha: str) -> bool:
-    """Object entry of a pack is valid (read by blocks)."""
+def entry_ok(z_in: zipfile.ZipFile, sha: str,
+             spend=None) -> bool:
+    """Object entry of a pack is valid (read by blocks);
+    spend: see stream_ok."""
     with z_in.open(vcsstore.PREFIX + sha) as f:
-        return stream_ok(sha, f)
+        return stream_ok(sha, f, spend)
+
+
+def pack_problem(z_in: zipfile.ZipFile, size: int) -> str:
+    """Why a pack of size bytes is refused before it is
+    read: its entries claim more data than it holds
+    (packs are stored, not deflated: a deflated entry
+    could expand without bound)."""
+    total = 0
+    for info in z_in.infolist():
+        total += info.file_size
+        if info.file_size > size or total > size:
+            return "Pack entries are larger than the pack"
+    return ""
+
+
+def _new_commits(get, new_head: str, old_head: str
+                 ) -> tuple[list, bool]:
+    """(commits of new_head down to old_head, newest
+    first; old_head reached). A fast-forward reads only
+    the new commits; else the whole new history."""
+    walked = []
+    for sha, c in history(get, new_head):
+        if sha == old_head:
+            return walked, True
+        walked.append((sha, c))
+    return walked, not old_head
+
+
+def _commit_problem(get, has, sha: str, c: dict,
+                    author: str | None):
+    """(status, message) if a new commit is invalid;
+    author: the required author or None."""
+    tree_sha = c["tree"]
+    if not has(tree_sha):
+        return 400, (f"Commit {sha[:8]} refers to "
+                     "objects missing on the server")
+    tree = read_tree(get, tree_sha)
+    if tree is None:
+        return 400, (f"Commit {sha[:8]}: tree "
+                     f"{tree_sha[:8]} is not a tree")
+    problem = tree_problem(tree)
+    if problem:
+        return 400, f"Commit {sha[:8]}: {problem}"
+    if not all(map(has, tree.values())):
+        return 400, (f"Commit {sha[:8]} refers to "
+                     "objects missing on the server")
+    parent = c.get("parent", "")
+    if parent and has(parent) and \
+            load_commit(get, parent) is None:
+        return 400, (f"Commit {sha[:8]}: parent is not "
+                     "a valid commit")
+    if author is not None and c.get("author") != author:
+        return 403, (f"Commit {sha[:8]} author is not "
+                     f"'{author}' (set 'vcs user')")
+    return None
 
 
 def check_push(get, has, new_head, old_head, force, user,
@@ -275,33 +372,24 @@ def check_push(get, has, new_head, old_head, force, user,
     """Return (status, message) if the push is invalid.
     has(sha): the object is stored or being pushed; every
     tree and blob of a new commit must be. user is
-    (name, role); admins may push any author."""
-    if new_head:
-        if load_commit(get, new_head) is None:
-            return 400, "Invalid push: HEAD is not a commit"
-    old = {h for h, _ in history(get, old_head)}
-    if not force and old_head and old_head not in \
-            (h for h, _ in history(get, new_head)):
-        return 409, ("Conflict: remote HEAD is ahead. "
-                     "Pull first or use --force.")
-    check_author = author_check and user[1] != "admin"
-    for sha, c in history(get, new_head):
-        if sha in old:
-            break
-        tree = load_tree(get, c.get("tree", ""))
-        problem = tree_problem(tree)
-        if problem:
-            return 400, f"Commit {sha[:8]}: {problem}"
-        if not has(c.get("tree", "")) or \
-                not all(map(has, tree.values())):
-            return 400, (f"Commit {sha[:8]} refers to "
-                         "objects missing on the server")
-        parent = c.get("parent", "")
-        if parent and has(parent) and \
-                load_commit(get, parent) is None:
-            return 400, (f"Commit {sha[:8]}: parent is not "
-                         "a valid commit")
-        if check_author and c.get("author") != user[0]:
-            return 403, (f"Commit {sha[:8]} author is not "
-                         f"'{user[0]}' (set 'vcs user')")
-    return None
+    (name, role); admins may push any author and
+    overwrite history (force)."""
+    if new_head and load_commit(get, new_head) is None:
+        return 400, "Invalid push: HEAD is not a commit"
+    new, reached = _new_commits(get, new_head, old_head)
+    if not reached:
+        if not force:
+            return 409, ("Conflict: remote HEAD is ahead. "
+                         "Pull first or use --force.")
+        if user[1] != "admin":
+            return 403, ("Forbidden: a force push that "
+                         "overwrites remote history needs "
+                         "the 'admin' role")
+        old = {h for h, _ in history(get, old_head)}
+        new = list(itertools.takewhile(
+            lambda x: x[0] not in old, new))
+    author = user[0] if author_check and \
+        user[1] != "admin" else None
+    return next(filter(None, (
+        _commit_problem(get, has, sha, c, author)
+        for sha, c in new)), None)

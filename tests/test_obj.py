@@ -5,6 +5,7 @@ safety (bounded memory, no partial writes).
 Run: python -m unittest discover -s tests
 """
 import hashlib
+import contextlib
 import os
 import sys
 import tempfile
@@ -111,17 +112,30 @@ class Objects(unittest.TestCase):
         self.assertEqual(Path("keep").read_bytes(), b"1")
 
     def test_fsync_policy(self):
-        """Objects and HEAD reach the disk; working files
-        and INDEX (rebuildable) are not synced."""
+        """Objects reach the disk before HEAD does: one
+        os.sync() on POSIX, an fsync per object where there
+        is none (Windows); the UNSYNCED marker and HEAD are
+        fsynced; working files and INDEX (rebuildable) are
+        not synced."""
         Path("f").write_bytes(b"data")
-        with mock.patch.object(vcsrepo.os, "fsync") as fs:
+        vcsrepo.sync_objects()  # no marker left by others
+        flush_all = hasattr(os, "sync")
+        with mock.patch.object(vcsrepo.os, "fsync") as fs, \
+                (mock.patch.object(vcsrepo.os, "sync")
+                 if flush_all else contextlib.nullcontext()) as sy:
+
+            def calls():
+                return fs.call_count, sy.call_count if sy else 0
             sha = vcsrepo.store_file(Path("f"))
             vcsrepo.hash_and_store(b"tree")
+            self.assertEqual(fs.call_count, 1)  # the marker
             vcsrepo.atomic_write_text(vcsrepo.HEAD_FILE, sha)
-            self.assertEqual(fs.call_count, 3)
+            synced = calls()
+            self.assertEqual(synced, (2, 1) if flush_all
+                             else (4, 0))
             vcsrepo.checkout_object(sha, Path("g"))
             vcsrepo.scan_workspace()
-            self.assertEqual(fs.call_count, 3)
+            self.assertEqual(calls(), synced)
 
     def test_migrate_flat_layout(self):
         sha = vcsrepo.hash_and_store(b"old layout")

@@ -15,7 +15,9 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests"))
 
+import srvutil  # noqa: E402,F401  (no VCS_PROGRESS)
 import vcsrepo  # noqa: E402
 
 CLI = str(ROOT / "vcs-cli.py")

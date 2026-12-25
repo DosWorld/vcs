@@ -43,6 +43,7 @@ def born(st) -> int:
     return getattr(st, "st_birthtime_ns", st.st_ctime_ns)
 
 
+@unittest.skipUnless(os.name == "nt", "Windows attrib")
 class ReplaceNt(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

@@ -140,15 +140,30 @@ class Markdown(unittest.TestCase):
         self.assertNotIn("\x00", html)
 
     def test_linear_time(self):
-        cases = ("`a" * (512 << 10),
-                 "".join("`" * k + "x" for k in range(1, 1400)),
-                 "|" + "`a|" * 300000 + "\n|-|\n",
-                 "``" + "a`b" * 300000)
-        for text in cases:
-            t = time.perf_counter()
-            markdown_to_html(text)
-            self.assertLess(time.perf_counter() - t, 5)
+        """Twice the text takes about twice the time (a
+        quadratic parser: 4x). Best of 3 runs of each, so
+        a loaded machine slows both sizes alike."""
+        cases = (lambda n: "`a" * n,
+                 lambda n: "".join("`" * k + "x"
+                                   for k in range(1, int(n))),
+                 lambda n: "|" + "`a|" * n + "\n|-|\n",
+                 lambda n: "``" + "a`b" * n)
+        sizes = ((128 << 10, 2), (1000, 2 ** 0.5),
+                 (150000, 2), (150000, 2))
+        for case, (n, half) in zip(cases, sizes):
+            small, big = case(int(n / half)), case(n)
+            self.assertAlmostEqual(len(big) / len(small), 2,
+                                   delta=0.1)
+            times = [min(self.timed(text) for _ in range(3))
+                     for text in (small, big)]
+            self.assertLess(times[1], 3 * times[0] + 0.05,
+                            (len(big), times))
 
+    @staticmethod
+    def timed(text: str) -> float:
+        t = time.perf_counter()
+        markdown_to_html(text)
+        return time.perf_counter() - t
 
 if __name__ == "__main__":
     unittest.main()

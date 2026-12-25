@@ -1,6 +1,7 @@
 """
 Unit tests for the server web UI helpers: file stats
-(size, last change) and the clone box.
+(size, last change), the clone box, the dashboard
+summary (task 102).
 Run: python3 -m unittest discover -s tests
 """
 import hashlib
@@ -15,7 +16,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+import vcshidx  # noqa: E402
 import vcshist  # noqa: E402
+import vcsops  # noqa: E402
 import vcsstore  # noqa: E402
 
 import vcsweb as srv  # noqa: E402
@@ -85,11 +88,11 @@ class LastChanges(unittest.TestCase):
                              self.r.head)
             tree = {"b": hashlib.sha256(b"22").hexdigest()}
             with zipfile.ZipFile(path) as zf:
-                st = srv.file_stats("t", zf, self.r.head, tree)
+                st = srv.file_stats(path, zf, self.r.head, tree)
             self.assertEqual(st["b"]["size"], 2)
             self.assertEqual(st["b"]["author"], "cat")
-            self.assertEqual(srv._REPO_CACHE["t"][0],
-                             self.r.head)
+            self.assertEqual(vcshidx._CACHE[
+                vcsops.name_key(path)][0], self.r.head)
 
     def test_fmt_size(self):
         self.assertEqual(srv.fmt_size(5), "5 B")
@@ -160,6 +163,39 @@ class CloneBox(unittest.TestCase):
         self.assertIn('onclick="copyCmd(this)"', h)
         self.assertIn("function copyCmd",
                       srv.wrap_page("t", "repos", h))
+
+
+class Dashboard(unittest.TestCase):
+    """Task 102: '/' does not fill the archive cache;
+    the repo page lists RECENT commits of all counted."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.st = Path(self.tmp.name)
+        r = Repo()
+        for i in range(srv.RECENT + 10):
+            r.commit({"a.txt": f"{i}".encode()}, "u", f"t{i}")
+        self.zip = self.st / "dash.zip"
+        vcsstore.rewrite(self.zip, sorted(r.objs.items()), r.head)
+
+    def tearDown(self):
+        vcsops.drop(self.zip)
+        self.tmp.cleanup()
+
+    def test_index_without_archive_cache(self):
+        vcsops.drop(self.zip)
+        page = srv.index_page(self.st, "http://h")
+        self.assertIn(f"Commits: {srv.RECENT + 10}", page)
+        self.assertNotIn(vcsops.name_key(self.zip),
+                         vcsops._ARCHIVES)
+
+    def test_repo_page_recent(self):
+        info = srv.get_repo_details(self.zip)
+        self.assertEqual(info["commit_count"], srv.RECENT + 10)
+        self.assertEqual(len(info["commits"]), srv.RECENT)
+        self.assertEqual(info["commits"][0]["timestamp"],
+                         f"t{srv.RECENT + 9}")
+        self.assertIn("a.txt", info["tree"])
 
 
 if __name__ == "__main__":

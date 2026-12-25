@@ -11,7 +11,8 @@ history() walks commits from HEAD; changes() adds the
 paths each commit changed (a commit whose parent is
 missing, e.g. after "gc N", changes all its paths);
 history_index() maps every path to the commits that
-changed it, newest first; commit_diff() builds the
+changed it, newest first (also incrementally, from
+the index of an older head); commit_diff() builds the
 per-file unified diff of a commit against its parent.
 """
 from __future__ import annotations
@@ -60,8 +61,13 @@ def load_commit(get: Getter, sha: str) -> dict | None:
     return c
 
 
+def read_tree(get: Getter, sha: str) -> dict | None:
+    """A tree; None if absent or not a tree object."""
+    return _load(get, sha)
+
+
 def load_tree(get: Getter, sha: str) -> dict:
-    return _load(get, sha) or {}
+    return read_tree(get, sha) or {}
 
 
 def history(get: Getter, head: str
@@ -77,17 +83,23 @@ def history(get: Getter, head: str
         head = c.get("parent", "")
 
 
-def changes(get: Getter, head: str):
-    """Yield (sha, commit, changed paths) from head."""
-    cur = None
+def changes(get: Getter, head: str, stop: str = ""):
+    """Yield (sha, commit, changed paths) from head down
+    to stop (excluded) or the root; each commit and tree
+    is read once."""
+    newer = None  # (sha, commit, tree) waiting for its parent
     for sha, c in history(get, head):
-        if cur is None:
-            cur = load_tree(get, c.get("tree", ""))
-        parent = load_commit(get, c.get("parent", "")) or {}
-        prev = load_tree(get, parent.get("tree", ""))
-        yield sha, c, {p for p in cur.keys() | prev.keys()
-                       if cur.get(p) != prev.get(p)}
-        cur = prev
+        tree = newer[2] if newer and \
+            newer[1]["tree"] == c["tree"] \
+            else load_tree(get, c["tree"])
+        if newer:
+            yield newer[0], newer[1], {
+                p for p, _ in newer[2].items() ^ tree.items()}
+        if sha == stop:
+            return
+        newer = (sha, c, tree)
+    if newer:  # root, or its parent is missing (gc N)
+        yield newer[0], newer[1], set(newer[2])
 
 
 def commit_info(sha: str, c: dict) -> dict:
@@ -96,15 +108,35 @@ def commit_info(sha: str, c: dict) -> dict:
             "message": c.get("message", "")}
 
 
-def history_index(get: Getter, head: str
-                  ) -> dict[str, list[dict]]:
-    """Path -> commits that changed it, newest first."""
+def build_index(get: Getter, head: str, base: str = "",
+                base_index: dict | None = None,
+                base_count: int = 0) -> tuple[dict, int]:
+    """(path -> commits that changed it, newest first;
+    number of commits in the history of head).
+    base_index, base_count: the index and count of an
+    older head base; if head descends from it, only the
+    newer commits are walked."""
     index: dict[str, list[dict]] = {}
-    for sha, c, changed in changes(get, head):
+    last, count = None, 0
+    for sha, c, changed in changes(get, head, base):
         info = commit_info(sha, c)
         for path in changed:
             index.setdefault(path, []).append(info)
-    return index
+        last, count = c, count + 1
+    if base_index is None or not base or last is None or \
+            last.get("parent") != base:
+        return index, count
+    merged = dict(base_index)
+    for path, infos in index.items():
+        merged[path] = infos + base_index.get(path, [])
+    return merged, count + base_count
+
+
+def history_index(get: Getter, head: str, base: str = "",
+                  base_index: dict | None = None
+                  ) -> dict[str, list[dict]]:
+    """The index of build_index()."""
+    return build_index(get, head, base, base_index)[0]
 
 
 def _lines(blocks, sha: str | None):

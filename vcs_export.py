@@ -21,6 +21,10 @@ is exported.
 """
 from __future__ import annotations
 
+if __name__ == "__main__":  # Ctrl+C while modules load
+    import vcsstart
+    vcsstart.guard()
+
 import os
 import shutil
 import sys
@@ -29,6 +33,7 @@ import zipfile
 import zlib
 from pathlib import Path, PurePosixPath
 
+import vcsprog
 import vcssig
 import vcsstore
 from vcshist import load_commit, load_tree
@@ -70,24 +75,30 @@ def _write_tree(blocks, tree: dict, root: Path) -> None:
     problem = tree_problem(tree, CASE_INSENSITIVE)
     if problem:
         raise ExportError(f"cannot export this tree: {problem}")
-    for path, blob in sorted(tree.items()):
-        raw = blocks(blob) if is_sha(blob) else None
-        if raw is None:
-            raise ExportError(f"object {str(blob)[:12]} of "
-                              f"'{path}' is missing")
-        target = root / PurePosixPath(path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            with open(target, "xb") as f:
-                for chunk in unpacked(blob, raw):
-                    f.write(chunk)
-        except FileExistsError:
-            raise ExportError(
-                f"'{path}' collides with another file "
-                "(case-insensitive file system?)") from None
-        except CorruptObject:
-            raise ExportError(f"object {blob[:12]} of "
-                              f"'{path}' is corrupted") from None
+    with vcsprog.Progress("export", len(tree), "files") as bar:
+        for path, blob in sorted(tree.items()):
+            _write_file(blocks, path, blob, root)
+            bar.add()
+
+
+def _write_file(blocks, path: str, blob, root: Path) -> None:
+    raw = blocks(blob) if is_sha(blob) else None
+    if raw is None:
+        raise ExportError(f"object {str(blob)[:12]} of "
+                          f"'{path}' is missing")
+    target = root / PurePosixPath(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with open(target, "xb") as f:
+            for chunk in vcsprog.counted(unpacked(blob, raw)):
+                f.write(chunk)
+    except FileExistsError:
+        raise ExportError(
+            f"'{path}' collides with another file "
+            "(case-insensitive file system?)") from None
+    except CorruptObject:
+        raise ExportError(f"object {blob[:12]} of "
+                          f"'{path}' is corrupted") from None
 
 
 def export(zip_path: Path, dest: Path, ref: str = ""
@@ -150,4 +161,7 @@ def main(argv: list[str]) -> int:
 
 if __name__ == "__main__":
     vcssig.raise_on_stop()
-    sys.exit(main(sys.argv[1:]))
+    try:
+        sys.exit(main(sys.argv[1:]))
+    finally:
+        vcssig.finished()

@@ -86,15 +86,34 @@ def unpacked_size(blocks) -> int:
     return size + len(z.flush())
 
 
-def stream_ok(name: str, f) -> bool:
+class TooLarge(ValueError):
+    """Objects of a request unpack to more than allowed."""
+
+
+class Budget:
+    """Bytes left to unpack for one request; calling it
+    with a count spends them, TooLarge when exhausted."""
+
+    def __init__(self, limit: int):
+        self.left = limit
+
+    def __call__(self, n: int) -> None:
+        self.left -= n
+        if self.left < 0:
+            raise TooLarge("objects unpack to too much data")
+
+
+def stream_ok(name: str, f, spend=None) -> bool:
     """True if the zlib stream in file f is the object
-    name; reads f by blocks."""
+    name; reads f by blocks. spend: a Budget charged
+    with the unpacked bytes (it raises TooLarge)."""
     if not is_sha(name):
         return False
     try:
-        for _ in unpacked(name, iter(lambda: f.read(BLOCK),
-                                     b"")):
-            pass
+        for out in unpacked(name, iter(lambda: f.read(BLOCK),
+                                       b"")):
+            if spend:
+                spend(len(out))
     except CorruptObject:
         return False
     return True

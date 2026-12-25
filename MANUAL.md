@@ -81,40 +81,38 @@ standalone executables:
 
 ## 2. Installation
 
-The client is `vcs` and the server is `vcs-server`; both import
-the `vcs*.py` modules next to them (for example `vcsrepo.py`,
-`vcsstore.py`, `vcsops.py`, `vcsweb.py`). Keep all files in one
-folder (a symlink to `vcs` or `vcs-server` from a `PATH`
-directory works).
+The client is `vcs-cli.py` and the server is `vcs-server.py`;
+both import the other `vcs*.py` modules (for example
+`vcsrepo.py`, `vcsstore.py`, `vcsops.py`, `vcsweb.py`), so keep
+all `*.py` files in one folder. Python 3.9 or newer is needed
+(standard library only). Below, `vcs` and `vcs-server` stand
+for these two scripts.
 
 ### macOS & Linux
-1. Copy all files to one folder and link the scripts into your
-   system `PATH`:
+1. Copy the files to one folder and put the wrapper `vcs.sh`
+   into your `PATH` as `vcs`:
    ```bash
-   chmod +x vcs vcs-server
-   sudo mkdir -p /usr/local/lib/vcs
-   sudo cp vcs vcs-server vcs*.py /usr/local/lib/vcs/
-   sudo ln -s /usr/local/lib/vcs/vcs /usr/local/bin/vcs
-   sudo ln -s /usr/local/lib/vcs/vcs-server \
-       /usr/local/bin/vcs-server
+   mkdir -p ~/vcs ~/bin
+   cp *.py MANUAL.md ~/vcs/
+   cp vcs.sh ~/bin/vcs && chmod +x ~/bin/vcs
    ```
+   `vcs.sh` runs `~/vcs/vcs-cli.py`; edit the path if the files
+   are elsewhere.
+2. Start the server with `python3 ~/vcs/vcs-server.py`.
 
 ### Windows
-1. Place `vcs`, `vcs-server` and all `vcs*.py` modules into a
-   dedicated folder (e.g. `C:\Tools\vcs`).
-2. Create two wrapper batch files in the same folder:
-   * **`vcs.bat`:**
-     ```bat
-     @echo off
-     python "%~dp0vcs" %*
-     ```
-   * **`vcs-server.bat`:**
-     ```bat
-     @echo off
-     python "%~dp0vcs-server" %*
-     ```
-3. Add `C:\Tools\vcs` to your Windows **Path** environment
-   variable.
+1. Copy all `*.py` files, `MANUAL.md` and `vcs.cmd` into one
+   folder (e.g. `C:\dev\vcs`) and add it to the **Path**
+   environment variable.
+2. `vcs.cmd` runs `c:\dev\vcs\vcs-cli.py` in a UTF-8 console;
+   edit its `set VCS=` line if the folder differs.
+3. Start the server with `python C:\dev\vcs\vcs-server.py`.
+
+### Upgrade
+Copy every `*.py` file (and `MANUAL.md`) again, not only the
+changed ones: new versions add modules (e.g. `vcsprog.py`,
+`vcsntfy.py`), and without them a tool or a feature fails.
+Then check the version with `vcs version`.
 
 ---
 
@@ -144,9 +142,18 @@ are created automatically on the first `vcs push`.
 * `--public-ui` (default off): Allow unauthenticated access to
   the Web UI (`/repo`, `/blob`, `/history`, `/commit`,
   `/snapshot`) even when `--token` is set.
+* `--notify` (default: disabled): Settings file (JSON) of
+  push notifications to an ntfy server.
 * `--max-body` (default `4096`): Largest request body in MB.
   Bodies are spooled to a temp file, not kept in memory; a single
   file larger than this cannot be pushed.
+* `--max-unpacked` (default `16384`): Most data in MB the
+  objects of one request may unpack to; more gets `413`.
+  Pack entries must be stored (not deflated) and no larger
+  than the request body.
+* `--max-conn` (default `64`): Connections served at once.
+  More get `503` at once (over TLS they are closed); clients
+  retry.
 * `--cert` (default: none): TLS certificate file (PEM). Enables
   HTTPS when used together with `--key`.
 * `--key` (default: none): TLS private key file (PEM).
@@ -163,12 +170,17 @@ are created automatically on the first `vcs push`.
   `/history/<name>`, `/commit/<name>/<hash>`,
   `/snapshot/<name>`). The `/` dashboard and `/manual` page
   remain public.
+* **Browser login:** On a protected Web UI page the browser
+  asks for a name and a password: enter the user name and, as
+  the password, the user's token (name `admin` for the `-t`
+  secret). There is no logout: close the browser. API calls
+  accept the Bearer token only.
 * **`--public-ui`:** Reverts the Web UI to public access while
   keeping the API protected. Useful when colleagues should browse
-  repositories without a token.
+  repositories without logging in.
 * **TLS:** Pass `--cert cert.pem --key key.pem` to serve HTTPS.
-  Without TLS, tokens are sent in plain text over the network —
-  use only on trusted LANs.
+  Without TLS, tokens (also from the browser login) are sent in
+  plain text over the network: use only on trusted LANs.
 * **Client side:** Configure the token with `vcs token <secret>`
   or the `VCS_TOKEN` environment variable. The client warns when
   a token is sent over plain HTTP.
@@ -192,8 +204,9 @@ users can be added without a restart.
 * `read`: Web UI, `/repos`, `info`, `objects`, `fetch` (clone and
   pull).
 * `write`: Everything of `read` plus `push`.
-* `admin`: Everything of `write` plus `gc`; exempt from the
-  author check.
+* `admin`: Everything of `write` plus `gc` and a `push --force`
+  that overwrites remote history (`write` gets 403); exempt
+  from the author check.
 
 * Create a token with `vcs-server --gen-token`, give the `token`
   to the user and put the `token_sha256` into the users file.
@@ -262,9 +275,11 @@ users can be added without a restart.
 ### Setup & Remote Management
 
 * `vcs init`: Creates a hidden `.myvcs/` directory in the current
-  working folder.
+  working folder. A `.myvcs/` without `objects/` and without
+  commits is repaired (the config is kept).
 * `vcs remote [<url>]`: With `<url>`: links the local folder to a
-  server URL (e.g. `vcs remote http://192.168.1.50:42000/my-app`).
+  server URL (e.g.
+  `vcs remote http://192.168.1.50:42000/my-app`).
   Without arguments: prints the current remote. Validates that
   the URL uses `http` or `https`.
 * `vcs token [<secret>|--clear]`: Without arguments: shows
@@ -280,7 +295,9 @@ users can be added without a restart.
   available on the server.
 * `vcs clone <url> [dir]`: Clones a repository from the server
   into a new folder and checks out `HEAD`. Rolls back `.myvcs/`
-  and the empty directory if the clone fails.
+  and the empty directory if the clone fails. On a server with
+  tokens, set `VCS_TOKEN` first: the token is not saved by
+  `clone` (see *Team Workflow*).
 
 ### Daily Workflow
 
@@ -305,7 +322,9 @@ users can be added without a restart.
 ### History & Rollback
 
 * `vcs reset [--soft|--mixed|--hard] [<commit>]`: Moves `HEAD` to
-  `<commit>` (or keeps current `HEAD` if omitted).
+  `<commit>`. Without `<commit>`: `--hard` resets to the server
+  `HEAD` (fetched first; the local `HEAD` when no remote is set),
+  `--soft`/`--mixed` keep the current `HEAD`.
   `--soft`/`--mixed` only move `HEAD` (no staging area exists);
   `--hard` also overwrites workspace files to match the target
   commit's tree, deleting files not present there. Empty
@@ -343,7 +362,8 @@ after SIGTERM, 149 after Ctrl+Break).
   request is retried 3 times on network errors, and an
   interrupted push resumes: a rerun sends only objects the server
   lacks. Fails if remote `HEAD` is ahead unless `--force` (`-f`)
-  is passed. `--dry-run` reports how many objects would be sent
+  is passed (overwriting remote history needs the `admin`
+  role). `--dry-run` reports how many objects would be sent
   without uploading. Validates the local commit chain before
   sending.
 * `vcs pull [--dry-run]`: Downloads the missing objects in
@@ -380,6 +400,31 @@ after SIGTERM, 149 after Ctrl+Break).
 * `vcs clean [-f]`: Lists untracked files. With `-f`, deletes
   them and removes empty directories (preserving directories
   present in `HEAD`).
+
+### Progress Bar
+
+Long operations show one line on stderr, redrawn in
+place, for example:
+
+```
+push  [##########------]  58%  37.9/65.6 MB  1.2 MB/s
+checkout  [######------]  66%  2650/3980 files  ETA 0:04
+```
+
+It appears for `push` (bytes sent), `pull` and `clone`
+(objects stored, bytes received), for writing and
+hashing working files (`checkout`, `commit`, `status`,
+`diff`),
+for `fsck`, `gc` and `vcs_export.py`. Nothing is drawn
+for work shorter than 0.5 s, and the line is erased
+when the work ends, fails or is cancelled.
+
+It is shown only when stderr is a terminal. The
+`VCS_PROGRESS` environment variable overrides this:
+`0` never shows it, `1` always does. With the bar
+shown, the `pack i/N uploaded` and `batch i/N fetched`
+lines are not printed; without it they are, so logs
+are as before.
 
 ### General
 
@@ -442,13 +487,21 @@ vcs gc 1
 vcs undo
 vcs push --force
 ```
+`push --force` that overwrites server history needs the
+`admin` role.
 
-### Discard Local Changes (Reset Workspace to HEAD)
+### Discard Local Work (Reset to the Server HEAD)
 ```bash
 vcs reset --hard
 ```
-Restores every tracked file to the state of the current `HEAD`
-and removes files that are not in `HEAD`.
+Fetches the server `HEAD` and makes `HEAD` and every tracked
+file equal to it; files not in it are removed. Unpushed commits
+and uncommitted changes are dropped (like `git reset --hard
+origin`). This is the way out when local and server histories
+have no common commit (e.g. after a server import without
+history) or another user's force push replaced the server
+history. Offline, or to reset to the local `HEAD`, pass the
+commit: `vcs reset --hard <hash>`.
 
 ### Move HEAD to an Earlier Commit
 ```bash
@@ -495,14 +548,27 @@ vcs push --dry-run
 vcs-server --gen-token          # once per user
 vcs-server -u users.json --cert cert.pem --key key.pem
 
-# each user
-vcs clone https://server:42000/my-app && cd my-app
-vcs token <my-token>
+# each user (Linux/macOS)
+VCS_TOKEN=<my-token> vcs clone https://server:42000/my-app
+cd my-app
+vcs token <my-token>            # clone does not save it
 vcs user alice
 # ... edit ...
 vcs commit -m "Fix parser"
 vcs pull                        # rebase onto teammates' work
 vcs push
+```
+A new clone has no config, so `vcs clone` takes the token only
+from the `VCS_TOKEN` environment variable. On Windows run
+`set VCS_TOKEN=<my-token>` (PowerShell:
+`$env:VCS_TOKEN="<my-token>"`), then `vcs clone <url>`. Without
+the variable, use an empty folder instead of `clone`:
+```bash
+vcs init
+vcs token <my-token>
+vcs user alice
+vcs remote https://server:42000/my-app
+vcs pull
 ```
 If `vcs push` reports that remote `HEAD` has new commits, run
 `vcs pull` and push again. When the same lines were changed by
@@ -565,6 +631,6 @@ The dashboard, `/manual`, `/repo/<name>`, `/blob/...`, and
 * **`gc --dry-run` is a no-op notice.** Server-side garbage
   collection is not simulated in dry-run mode.
 * **Large repositories.** Push sends packs of about 64 MB, pull
-  fetches batches of 1000 objects, both print a line per
-  pack/batch; a single file must fit in the server `--max-body`
-  limit (4 GB by default).
+  fetches batches of 1000 objects, both show a progress bar
+  or print a line per pack/batch; a single file must fit in
+  the server `--max-body` limit (4 GB by default).

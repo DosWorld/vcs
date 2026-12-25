@@ -15,24 +15,21 @@ import atexit
 import fnmatch
 import getpass
 import hashlib
-import http.client
 import json
 import os
 import re
-import shutil
 import stat
 import sys
 import tempfile
 import threading
 import time
 import urllib.error
-import urllib.request
 import zipfile
 import zlib
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 
 import vcsfile
+import vcsprog
 import vcssig
 from vcspack import objects_since
 from vcsvalid import (BLOCK, CASE_INSENSITIVE, META_MAX,
@@ -142,6 +139,12 @@ def file_blocks(path: Path):
             yield chunk
 
 
+def _read_working(path: Path):
+    """file_blocks() of a working file, shown in the
+    progress bar."""
+    return vcsprog.counted(file_blocks(path))
+
+
 def _tag() -> str:
     """Temp file tag unique per process and thread."""
     return f"{os.getpid()}.{threading.get_ident()}"
@@ -191,6 +194,7 @@ def parallel(fn, items) -> list:
     """[fn(x) for x in items] in WORKERS threads. On an
     error or Ctrl+C the queued items are dropped, not
     run (a plain pool would finish all of them)."""
+    from concurrent.futures import ThreadPoolExecutor
     pool = ThreadPoolExecutor(WORKERS)
     try:
         return list(pool.map(fn, items))
@@ -335,7 +339,7 @@ def hash_and_store(data: bytes) -> str:
 
 def file_sha(path: Path) -> str:
     h = hashlib.sha256()
-    for chunk in file_blocks(path):
+    for chunk in _read_working(path):
         h.update(chunk)
     return h.hexdigest()
 
@@ -350,7 +354,7 @@ def store_file(path: Path) -> str:
 
     def packed():
         z = zlib.compressobj()
-        for chunk in file_blocks(path):
+        for chunk in _read_working(path):
             h.update(chunk)
             yield z.compress(chunk)
         yield z.flush()
@@ -383,8 +387,9 @@ def iter_object(obj_hash: str):
 def checkout_object(obj_hash: str, target: Path) -> None:
     """Write an object to a file atomically; a corrupt
     object leaves the file as it was."""
-    atomic_write_stream(target, iter_object(obj_hash),
-                        sync=False)
+    atomic_write_stream(
+        target, vcsprog.counted(iter_object(obj_hash)),
+        sync=False)
 
 
 def read_small(obj_hash: str, limit: int) -> bytes | None:
@@ -406,6 +411,27 @@ def object_exists(obj_hash: str) -> bool:
 
 def get_head() -> str:
     return HEAD_FILE.read_text(encoding="utf-8").strip() if HEAD_FILE.exists() else ""
+
+
+def repo_problem() -> str:
+    """Empty string for a usable working copy, else the
+    error text. Missing HEAD or tags/ is harmless;
+    objects/ is not."""
+    if not VCS_DIR.is_dir():
+        if VCS_DIR.exists():
+            return "Error: .myvcs is not a directory."
+        return ("Error: not a vcs repository (run 'vcs init' "
+                "first).")
+    for d in (OBJECTS_DIR, TAGS_DIR):
+        if d.exists() and not d.is_dir():
+            return (f"Error: .myvcs is damaged: {d.name} is "
+                    "not a directory.")
+    if OBJECTS_DIR.is_dir():
+        return ""
+    hint = ("History is lost; clone the repository again."
+            if get_head() else "Run 'vcs init' to repair it.")
+    return ("Error: .myvcs is damaged: objects/ is missing. "
+            + hint)
 
 
 def _json_obj(sha: str) -> dict | None:
@@ -483,7 +509,11 @@ def _token() -> str:
         os.environ.get("VCS_TOKEN", "")
 
 
-def make_request(url: str, data: bytes | None = None, method: str = "GET") -> urllib.request.Request:
+def make_request(url: str, data: bytes | None = None,
+                 method: str = "GET"):
+    """A urllib Request with the token (urllib.request
+    is loaded on use: a faster start)."""
+    import urllib.request
     headers = {}
     token = _token()
     if token:
@@ -553,9 +583,16 @@ class StatCache:
             if not out[rel]:
                 todo.append((rel, path, store, st))
         if todo:
-            for (rel, *_), sha in zip(todo, parallel(
-                    lambda t: self.sha(*t), todo)):
-                out[rel] = sha
+            label = "commit" if store else "scan"
+            with vcsprog.Progress(label, len(todo),
+                                  "files") as bar:
+                def one(t):
+                    sha = self.sha(*t)
+                    bar.add()
+                    return sha
+                shas = parallel(one, todo)
+                for (rel, *_), sha in zip(todo, shas):
+                    out[rel] = sha
         return out
 
     def save(self) -> None:
@@ -667,6 +704,7 @@ def materialize(tree: dict, head: str | None = None,
             checkout_object(t[2], t[1])
         except OSError as e:
             raise _Busy(t[0], e) from None
+        bar.add()
     try:
         for rel in gone:
             try:
@@ -675,7 +713,9 @@ def materialize(tree: dict, head: str | None = None,
                 raise _Busy(rel, e) from None
             cache.new.pop(rel, None)
         cleanup_empty_dirs(keep_paths=tree, only=gone)
-        parallel(write, todo)
+        with vcsprog.Progress("checkout", len(todo),
+                              "files") as bar:
+            parallel(write, todo)
     except _Busy as e:
         print(f"Error: cannot change '{e.args[0]}': "
               f"{e.args[1].strerror or e.args[1]}.\n"
@@ -876,21 +916,33 @@ PACK_BYTES = int(os.environ.get("VCS_PACK_MB", "64")) << 20
 def _transient(e: Exception) -> bool:
     if isinstance(e, urllib.error.HTTPError):
         return e.code in (502, 503, 504)
+    import http.client  # loaded by urllib.request
     return isinstance(e, (urllib.error.URLError, OSError,
                           http.client.HTTPException))
 
 
 def http_read(req, timeout: float, out=None) -> bytes:
     """Send req and return the answer; with out (a
-    file) copy it there by blocks and return b"". Runs
+    file) copy it there by blocks, counted in the
+    progress bar, and return b"". Runs
     vcssig.interruptible: Ctrl+C acts at once."""
     def run() -> bytes:
+        import urllib.request
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             if out is None:
                 return resp.read()
             out.seek(0)
             out.truncate()
-            shutil.copyfileobj(resp, out, BLOCK)
+            # read1: what has arrived, not a full block
+            got = 0
+            try:
+                while chunk := resp.read1(BLOCK):
+                    out.write(chunk)
+                    vcsprog.received(len(chunk))
+                    got += len(chunk)
+            except BaseException:
+                vcsprog.received(-got)  # a retry counts anew
+                raise
             return b""
     return vcssig.interruptible(run)
 
@@ -913,20 +965,20 @@ def post(url: str, body, ctype: str, out=None) -> bytes:
         except Exception as e:
             if attempt == RETRIES or not _transient(e):
                 raise
+            vcsprog.clear()
             print(f"Network error ({e}); retry "
                   f"{attempt}/{RETRIES - 1}...")
             time.sleep(2 ** attempt)
     return b""
 
 
-def packs(objs: list[str]) -> list[list[str]]:
-    """Split objects into packs of about PACK_BYTES (a
+def packs(sizes: dict[str, int]) -> list[list[str]]:
+    """Split objects (name -> stored size) into packs of about PACK_BYTES (a
     larger object gets a pack of its own); at least one
     pack, maybe empty."""
     out: list[list[str]] = [[]]
     size = 0
-    for obj in objs:
-        n = obj_path(obj).stat().st_size
+    for obj, n in sizes.items():
         if out[-1] and size + n > PACK_BYTES:
             out.append([])
             size = 0
@@ -1021,7 +1073,8 @@ def store_packed(sha: str, f) -> None:
             _drop(tmp)
 
 
-def _fetch_batch(remote: str, batch: list[str]) -> set[str]:
+def _fetch_batch(remote: str, batch: list[str],
+                 bar: vcsprog.Progress) -> set[str]:
     """Download and store one batch; return the stored
     hashes. The response goes to a temp file."""
     body = json.dumps({"objects": batch}).encode("utf-8")
@@ -1030,6 +1083,7 @@ def _fetch_batch(remote: str, batch: list[str]) -> set[str]:
         post(f"{remote}/fetch", body, "application/json",
              out=tmp)
         if not zipfile.is_zipfile(tmp):
+            vcsprog.clear()
             print("Error: server returned invalid archive. "
                   "HEAD not updated.")
             sys.exit(1)
@@ -1043,9 +1097,11 @@ def _fetch_batch(remote: str, batch: list[str]) -> set[str]:
                         store_packed(sha, f)
                 except (zipfile.BadZipFile, EOFError) as e:
                     raise CorruptObject(sha) from e
+                bar.add()
             try:
                 parallel(store, got)
             except CorruptObject as e:
+                vcsprog.clear()
                 print(f"Error: object {e.args[0][:12]} from the "
                       "server is damaged. HEAD not updated.")
                 sys.exit(1)
@@ -1061,10 +1117,12 @@ def fetch_objects(remote: str, wanted: list[str]) -> None:
     batches = [wanted[i:i + FETCH_BATCH]
                for i in range(0, len(wanted), FETCH_BATCH)]
     lost = 0
-    for i, batch in enumerate(batches, 1):
-        lost += len(set(batch) - _fetch_batch(remote, batch))
-        if len(batches) > 1:
-            print(f"  batch {i}/{len(batches)} fetched")
+    with vcsprog.Progress("pull", len(wanted)) as bar:
+        for i, batch in enumerate(batches, 1):
+            got = _fetch_batch(remote, batch, bar)
+            lost += len(set(batch) - got)
+            if len(batches) > 1 and not bar.enabled:
+                print(f"  batch {i}/{len(batches)} fetched")
     if lost:
         print(f"Error: {lost} objects missing after "
               "fetch. HEAD not updated.")

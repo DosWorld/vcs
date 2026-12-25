@@ -7,8 +7,10 @@
 
 from __future__ import annotations
 
-import difflib
-import http.client
+if __name__ == "__main__":  # Ctrl+C while modules load
+    import vcsstart
+    vcsstart.guard()
+
 import json
 import os
 import re
@@ -18,11 +20,11 @@ import sys
 import tempfile
 import time
 import urllib.error
-import urllib.request
 import zipfile
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlparse
 
+import vcsprog
 import vcssig
 from vcshist import DIFF_MAX_BYTES
 from vcsrebase import rebase_resume, rebase_start
@@ -37,6 +39,7 @@ from vcsrepo import (HEAD_FILE, OBJECTS_DIR, REBASE_FILE,
                      check_unsynced, migrate_objects, obj_path,
                      object_exists, packs, post,
                      read_small, iter_object, CorruptObject,
+                     repo_problem,
                      remote_info, require_clean,
                      require_no_rebase, resolve_commit_prefix,
                      resume_materialize, to_pull, to_push,
@@ -122,7 +125,8 @@ Daily Workflow:
   show <commit>             Show commit metadata and file list
 
 History & Rollback:
-  reset [--soft|--mixed|--hard] [<commit>]   Reset worktree to HEAD (or to <commit>)
+  reset [--soft|--mixed|--hard] [<commit>]   Reset to <commit>; none: HEAD
+                            (--hard: the server HEAD)
   checkout [-f] <hash>      Restore workspace files to a specific commit (6+ chars)
   undo [-f]                 Revert the last commit and restore previous files
   tag [-f] [<name> [<commit>]]  List or create tags (-f: move)
@@ -140,7 +144,7 @@ General:
   version                   Show client version
 """
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 
 
 # ---------------------------------------------------------------------------
@@ -160,18 +164,32 @@ def cmd_version():
 # ---------------------------------------------------------------------------
 
 def cmd_init():
-    if VCS_DIR.exists():
-        print("Repository is already initialized.")
-        return
-    OBJECTS_DIR.mkdir(parents=True)
-    TAGS_DIR.mkdir(parents=True)
-    atomic_write_text(HEAD_FILE, "")
-    print("Initialized empty repository in .myvcs/")
+    """Create .myvcs, or repair one without objects/ and
+    without commits (config and other files are kept)."""
+    new = not VCS_DIR.exists()
+    if not new:
+        problem = repo_problem()
+        if not problem:
+            print("Repository is already initialized.")
+            return
+        if any(p.exists() and not p.is_dir() for p in
+               (VCS_DIR, OBJECTS_DIR, TAGS_DIR)) or get_head():
+            fail(problem)
+    made = []
+    for d in (OBJECTS_DIR, TAGS_DIR):
+        if not d.is_dir():
+            d.mkdir(parents=True, exist_ok=True)
+            made.append(f"{d.name}/")
+    if not HEAD_FILE.exists():
+        atomic_write_text(HEAD_FILE, "")
+        made.append(HEAD_FILE.name)
+    if new:
+        print("Initialized empty repository in .myvcs/")
+    else:
+        print(f"Repaired .myvcs (created {', '.join(made)}).")
 
 
 def cmd_remote(url: str | None = None):
-    if not VCS_DIR.exists():
-        fail("Error: run 'vcs init' first.")
     cfg = load_config()
     if url is None:
         if "remote" in cfg:
@@ -189,8 +207,6 @@ def cmd_remote(url: str | None = None):
 
 
 def cmd_token(secret: str | None = None):
-    if not VCS_DIR.exists():
-        fail("Error: run 'vcs init' first.")
     cfg = load_config()
     if secret is None:
         if cfg.get("token"):
@@ -211,8 +227,6 @@ def cmd_token(secret: str | None = None):
 
 
 def cmd_user(name: str | None = None):
-    if not VCS_DIR.exists():
-        fail("Error: run 'vcs init' first.")
     if name is None:
         print(get_user())
         return
@@ -222,6 +236,16 @@ def cmd_user(name: str | None = None):
     print(f"Commit author set to: {cfg['user']}")
 
 
+def server_error(e: urllib.error.HTTPError) -> str:
+    """Message for an HTTP error answer of the server."""
+    body = e.read().decode("utf-8", errors="replace")
+    msg = f"Server error ({e.code}): {body or e.reason}"
+    if e.code == 401:
+        msg += ("\nHint: set VCS_TOKEN, or 'vcs token <token>' "
+                "in a working copy (it wins).")
+    return msg
+
+
 def cmd_repos(server_url: str):
     base = server_url.rstrip("/")
     req = make_request(f"{base}/repos")
@@ -229,13 +253,6 @@ def cmd_repos(server_url: str):
         data = json.loads(http_read(req, 30).decode("utf-8"))
     except json.JSONDecodeError:
         print("Error: server returned invalid JSON (check URL/token).")
-        sys.exit(1)
-    except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", errors="replace")
-        print(f"Server error ({e.code}): {body or e.reason}")
-        sys.exit(1)
-    except urllib.error.URLError as e:
-        print(f"Network error: {e.reason}")
         sys.exit(1)
 
     if not data.get("repos"):
@@ -271,7 +288,9 @@ def cmd_clone(repo_url: str, target_dir: str | None = None):
         os.chdir(orig_cwd)
         _rollback_clone(dest, made)
         if isinstance(e, Exception):
-            fail(f"Error during clone: {e}")
+            why = server_error(e) \
+                if isinstance(e, urllib.error.HTTPError) else e
+            fail(f"Error during clone: {why}")
         raise
     os.chdir(orig_cwd)
 
@@ -304,8 +323,6 @@ def _get_head_tree() -> dict:
 
 
 def cmd_status(short: bool = False):
-    if not VCS_DIR.exists():
-        fail("Error: not a vcs repository (run 'vcs init' first).")
     head = get_head()
     if head and not is_commit_obj(head):
         fail("Error: HEAD is corrupted (run 'vcs fsck' or 'vcs undo').")
@@ -354,8 +371,6 @@ def cmd_status(short: bool = False):
 
 
 def cmd_diff(commit_prefix: str | None = None):
-    if not VCS_DIR.exists():
-        fail("Error: not a vcs repository (run 'vcs init' first).")
     head = get_head()
     if commit_prefix:
         base_sha = resolve_commit_prefix(commit_prefix)
@@ -400,6 +415,7 @@ def cmd_diff(commit_prefix: str | None = None):
             print(f"{CYAN}Binary file {path} differs{RESET}")
             continue
 
+        import difflib  # loaded on use: faster start
         diff_lines = list(
             difflib.unified_diff(
                 old_lines,
@@ -440,9 +456,6 @@ def _read_small_file(path: str) -> bytes | None:
 
 
 def cmd_commit(message: str):
-    if not VCS_DIR.exists():
-        fail("Error: run 'vcs init' first.")
-
     require_no_rebase()
     if not message.strip():
         message = "Update"
@@ -476,8 +489,6 @@ def cmd_commit(message: str):
 def cmd_log(oneline: bool = False, stat: bool = False,
             reverse: bool = False):
     """History oldest first; reverse: newest first."""
-    if not VCS_DIR.exists():
-        fail("Error: not a vcs repository.")
     curr = get_head()
     if not curr:
         print("Commit history is empty.")
@@ -508,8 +519,6 @@ def cmd_log(oneline: bool = False, stat: bool = False,
 
 
 def cmd_show(commit_prefix: str):
-    if not VCS_DIR.exists():
-        fail("Error: not a vcs repository.")
     sha = resolve_commit_prefix(commit_prefix)
     if not sha:
         fail(f"Error: commit '{commit_prefix}' not found or ambiguous.")
@@ -534,10 +543,8 @@ def cmd_show(commit_prefix: str):
 def cmd_reset(mode: str = "mixed",
               target: str | None = None) -> None:
     """vcs reset [--soft|--mixed|--hard] [<commit>]
-    Without <commit>: reset to the current HEAD."""
-    if not VCS_DIR.exists():
-        print("reset: repository not initialized (run 'vcs init' first)", file=sys.stderr)
-        sys.exit(1)
+    Without <commit>: --hard resets to the server HEAD
+    (the local HEAD if no remote), others to HEAD."""
     require_no_rebase()
 
     if target is None and mode != "hard" and TARGET_FILE.exists():
@@ -546,7 +553,8 @@ def cmd_reset(mode: str = "mixed",
               f"HEAD {get_head()[:12] or '(empty)'}.")
         return
     if target is None:
-        target_sha = get_head()
+        target_sha = server_target() if mode == "hard" \
+            else get_head()
         if not target_sha:
             print("reset: HEAD is empty, nothing to reset to", file=sys.stderr)
             sys.exit(1)
@@ -581,8 +589,6 @@ def cmd_reset(mode: str = "mixed",
 # ---------------------------------------------------------------------------
 
 def cmd_checkout(commit_hash: str, force: bool = False):
-    if not VCS_DIR.exists():
-        fail("Error: not a vcs repository.")
     require_no_rebase()
     full_hash = resolve_commit_prefix(commit_hash)
     if not full_hash:
@@ -595,8 +601,6 @@ def cmd_checkout(commit_hash: str, force: bool = False):
 
 
 def cmd_undo(force: bool = False):
-    if not VCS_DIR.exists():
-        fail("Error: not a vcs repository.")
     require_no_rebase()
     current = require_clean("undo", force)
     head = get_head()
@@ -628,8 +632,6 @@ def _tags() -> dict[str, str]:
 
 def cmd_tag(name: str | None = None, target: str | None = None,
             force: bool = False):
-    if not VCS_DIR.exists():
-        fail("Error: not a vcs repository.")
     if name is None:
         tags = _tags()
         if not tags:
@@ -687,17 +689,17 @@ def cmd_push(force: bool = False, dry_run: bool = False):
         return
 
     url = f"{remote}/push?force=1" if force else f"{remote}/push"
-    groups = packs(missing)
+    sizes = {o: obj_path(o).stat().st_size for o in missing}
+    groups = packs(sizes)
     try:
-        for i, group in enumerate(groups[:-1], 1):
-            _send_pack(f"{remote}/objects", group)
-            print(f"  pack {i}/{len(groups)} uploaded")
-        resp_body = _send_pack(url, groups[-1], local_head)
+        resp_body = _upload(remote, url, groups, sizes,
+                            local_head)
     except urllib.error.HTTPError as e:
         if e.code == 404 and len(groups) > 1:
             print("Old server (no /objects): sending one "
                   "pack.")
-            resp_body = _send_pack(url, missing, local_head)
+            resp_body = _upload(remote, url, [missing],
+                                sizes, local_head)
         elif e.code == 409:
             print("Error: remote HEAD moved while pushing "
                   "(another user pushed).\n"
@@ -716,15 +718,28 @@ def cmd_push(force: bool = False, dry_run: bool = False):
         print(f"Warning: server HEAD ({server_head[:8]}) differs from local ({local_head[:8]}).")
 
     elapsed = time.time() - t0
-    size_kb = sum(obj_path(o).stat().st_size
-                  for o in missing) / 1024
+    size_kb = sum(sizes.values()) / 1024
     print(
         f"Push complete: {len(missing)} objects ({size_kb:.1f} KB) uploaded in {elapsed:.2f}s, "
         f"HEAD -> {local_head[:8]}"
     )
 
 
+def _upload(remote: str, url: str, groups: list[list[str]],
+            sizes: dict[str, int], head: str) -> bytes:
+    """Send the packs, the last one with HEAD to url;
+    return its answer."""
+    total = sum(sizes.values())
+    with vcsprog.Progress("push", total, "B") as bar:
+        for i, group in enumerate(groups[:-1], 1):
+            _send_pack(f"{remote}/objects", group, sizes, bar)
+            if not bar.enabled:
+                print(f"  pack {i}/{len(groups)} uploaded")
+        return _send_pack(url, groups[-1], sizes, bar, head)
+
+
 def _send_pack(url: str, objs: list[str],
+               sizes: dict[str, int], bar: vcsprog.Progress,
                head: str | None = None) -> bytes:
     """POST objects (and HEAD) as a ZIP built in a temp
     file: memory does not grow with the pack size."""
@@ -734,7 +749,47 @@ def _send_pack(url: str, objs: list[str],
                 zf.writestr("HEAD", head.encode("utf-8"))
             for obj in objs:
                 zf.write(obj_path(obj), f"objects/{obj}")
-        return post(url, tmp, "application/zip")
+        body = bar.reader(tmp, sum(sizes[o] for o in objs))
+        return post(url, body, "application/zip")
+
+
+def remote_head(remote: str) -> tuple[str, list[str]]:
+    """Server HEAD and its objects missing here."""
+    warn_insecure_http()
+    head = remote_info(remote)["head"]
+    return head, (to_pull(remote, head) if head else [])
+
+
+def fetch_head(remote: str, head: str,
+               missing: list[str]) -> None:
+    """Fetch missing (from remote_head()); exit if the
+    server HEAD is not a valid commit."""
+    fetch_objects(remote, missing)
+    if head and not is_commit_obj(head):
+        print(f"Error: remote HEAD ({head[:8]}) is not a "
+              "valid commit. HEAD not updated.")
+        sys.exit(1)
+
+
+def server_target() -> str:
+    """Server HEAD for 'reset --hard' without a commit,
+    fetched; the local HEAD if no remote is set."""
+    remote = load_config().get("remote")
+    if not remote:
+        return get_head()
+    try:
+        head, missing = remote_head(remote)
+        fetch_head(remote, head, missing)
+    except urllib.error.HTTPError:
+        raise
+    except urllib.error.URLError as e:
+        fail(f"Network error: {e.reason}\n"
+             "reset --hard resets to the server HEAD; offline,"
+             " pass a commit: 'vcs reset --hard <hash>'.")
+    if not head:
+        fail("reset: the server HEAD is empty; pass a "
+             "commit to reset to.")
+    return head
 
 
 def cmd_pull(dry_run: bool = False, mode: str = ""):
@@ -746,9 +801,7 @@ def cmd_pull(dry_run: bool = False, mode: str = ""):
     remote = get_remote()
     require_no_rebase()
     t0 = time.time()
-    warn_insecure_http()
-    new_head = remote_info(remote)["head"]
-    missing = to_pull(remote, new_head) if new_head else []
+    new_head, missing = remote_head(remote)
     short = new_head[:8] if new_head else "empty"
 
     if dry_run:
@@ -757,11 +810,7 @@ def cmd_pull(dry_run: bool = False, mode: str = ""):
         return
 
     current = require_clean("pull")
-    fetch_objects(remote, missing)
-    if new_head and not is_commit_obj(new_head):
-        print(f"Error: remote HEAD ({short}) is not a valid "
-              "commit. HEAD not updated.")
-        sys.exit(1)
+    fetch_head(remote, new_head, missing)
     print(f"Fetched {len(missing)} objects in "
           f"{time.time() - t0:.2f}s, remote HEAD -> {short}")
 
@@ -824,8 +873,10 @@ def _gc_sync(remote: str, info: dict, current: dict) -> set:
     else:
         atomic_write_text(HEAD_FILE, new_head)
     stale = local_objects() - valid
-    for name in stale:
-        obj_path(name).unlink(missing_ok=True)
+    with vcsprog.Progress("gc", len(stale)) as bar:
+        for name in stale:
+            obj_path(name).unlink(missing_ok=True)
+            bar.add()
     for tag, sha in _tags().items():
         if not object_exists(sha):
             (TAGS_DIR / tag).unlink(missing_ok=True)
@@ -839,8 +890,6 @@ def cmd_fsck():
     HEAD and the tags: present, unpacks to its hash
     (commits and trees: load_commit/load_tree check it),
     tree paths safe. Each object is checked once."""
-    if not VCS_DIR.exists():
-        fail("Error: not a vcs repository.")
     starts = [("HEAD", get_head())] + [
         (f"tag {t}", sha) for t, sha in sorted(_tags().items())]
     if not any(sha for _, sha in starts):
@@ -849,12 +898,13 @@ def cmd_fsck():
     problems: list[str] = []
     commits: set[str] = set()
     blobs: dict[str, bool] = {}  # sha -> ok
-    for label, curr in starts:
-        while curr and curr not in commits:
-            commits.add(curr)
-            problems += _fsck_commit(curr, label, blobs)
-            commit = load_commit(curr)
-            curr = commit.get("parent", "") if commit else ""
+    with vcsprog.Progress("fsck") as bar:  # total unknown
+        for label, curr in starts:
+            while curr and curr not in commits:
+                commits.add(curr)
+                problems += _fsck_commit(curr, label, blobs, bar)
+                commit = load_commit(curr)
+                curr = commit.get("parent", "") if commit else ""
     if problems:
         print(f"fsck: {len(problems)} problem(s) found:")
         for p in problems[:50]:
@@ -866,8 +916,8 @@ def cmd_fsck():
           f"{sum(blobs.values())} blobs verified)")
 
 
-def _fsck_commit(sha: str, label: str,
-                 blobs: dict[str, bool]) -> list[str]:
+def _fsck_commit(sha: str, label: str, blobs: dict[str, bool],
+                 bar: vcsprog.Progress) -> list[str]:
     """Problems of one commit, its tree and new blobs."""
     if not object_exists(sha):
         return [f"missing commit {sha[:12]} ({label})"]
@@ -886,11 +936,12 @@ def _fsck_commit(sha: str, label: str,
         if not isinstance(blob, str) or blob in blobs:
             continue
         blobs[blob] = False
+        bar.add()
         if not object_exists(blob):
             out.append(f"missing blob {blob[:12]} for {path}")
             continue
         try:
-            for _ in iter_object(blob):
+            for _ in vcsprog.counted(iter_object(blob)):
                 pass
             blobs[blob] = True
         except (CorruptObject, OSError):
@@ -899,8 +950,6 @@ def _fsck_commit(sha: str, label: str,
 
 
 def cmd_clean(force: bool = False):
-    if not VCS_DIR.exists():
-        fail("Error: not a vcs repository.")
     if force:  # files of the replayed commit look untracked
         require_no_rebase()
     tree = _get_head_tree()
@@ -928,8 +977,10 @@ def cmd_clean(force: bool = False):
 # Cleanup
 # ---------------------------------------------------------------------------
 
-NO_RESUME = {"version", "init", "clone", "repos",
-             "remote", "user", "token", "reset", "fsck"}
+# commands that do not need a working copy
+NO_COPY = {"version", "init", "clone", "repos"}
+NO_RESUME = NO_COPY | {"remote", "user", "token", "reset",
+                       "fsck"}
 
 
 def _cleanup_leftover_temps():
@@ -945,7 +996,8 @@ def _cleanup_leftover_temps():
 # Main
 # ---------------------------------------------------------------------------
 
-if __name__ == "__main__":
+def main() -> None:
+    """Parse the command line and run the command."""
     vcssig.raise_on_stop()
     if len(sys.argv) < 2 or sys.argv[1] in {"help", "-h", "--help"}:
         cmd_help()
@@ -959,10 +1011,14 @@ if __name__ == "__main__":
     force_flag = bool({"-f", "--force"} & flags)
     dry = "--dry-run" in flags
     try:
-        if VCS_DIR.is_dir() and not lock_repo():
-            fail("Error: another vcs command is running in "
-                 "this working copy; wait for it to finish.")
-        if VCS_DIR.is_dir():
+        problem = repo_problem()
+        if problem and cmd not in NO_COPY:
+            fail(problem)
+        if not problem:  # never touch a damaged .myvcs
+            if not lock_repo():
+                fail("Error: another vcs command is running "
+                     "in this working copy; wait for it to "
+                     "finish.")
             n = migrate_objects()
             if n:
                 print(f"Moved {n} objects to the new layout "
@@ -972,8 +1028,8 @@ if __name__ == "__main__":
                 print(f"Removed {n} objects damaged by an "
                       "interrupted run; they are stored again "
                       "by the next commit or pull.")
-        if VCS_DIR.is_dir() and cmd not in NO_RESUME:
-            resume_materialize()
+            if cmd not in NO_RESUME:
+                resume_materialize()
         need = {"repos": 1, "clone": 1, "show": 1, "checkout": 1}
         if len(pos) < need.get(cmd, 0):
             fail(f"Error: '{cmd}' needs an argument. "
@@ -1041,13 +1097,18 @@ if __name__ == "__main__":
         print(f"\nOperation cancelled ({vcssig.describe(e)}). "
               "Local state preserved.")
         sys.exit(vcssig.exit_code(e))
-    except http.client.RemoteDisconnected:
+    except ConnectionResetError:  # also RemoteDisconnected
         print("Error: server closed connection unexpectedly (check server logs or corrupted archive).")
         sys.exit(1)
     except urllib.error.HTTPError as e:
-        err_body = e.read().decode("utf-8", errors="replace")
-        print(f"Server error ({e.code}): {err_body or e.reason}")
-        sys.exit(1)
+        fail(server_error(e))
     except urllib.error.URLError as e:
         print(f"Network error: {e.reason}")
         sys.exit(1)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    finally:
+        vcssig.finished()

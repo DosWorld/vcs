@@ -1,6 +1,9 @@
 """
 Test helper: start vcs-server.py on a free local port.
+Importing it also drops a developer's VCS_PROGRESS, so
+tool output in tests does not depend on it.
 """
+import os
 import socket
 import subprocess
 import sys
@@ -8,6 +11,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+os.environ.pop("VCS_PROGRESS", None)
 
 
 def free_port() -> int:

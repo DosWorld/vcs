@@ -54,6 +54,16 @@ def object_names(zf: zipfile.ZipFile) -> set[str]:
             if n.startswith(PREFIX) and len(n) > len(PREFIX)}
 
 
+def has(zf: zipfile.ZipFile | None):
+    """has(sha) -> the object is stored in zf (False
+    for zf None); looks it up in the central directory,
+    no set of all names is built."""
+    if zf is None:
+        return lambda sha: False
+    names = zf.NameToInfo
+    return lambda sha: PREFIX + sha in names
+
+
 def getter(zf: zipfile.ZipFile):
     """get(sha) -> raw object bytes, or None if absent
     or larger than META_MAX (read only for commits and

@@ -50,7 +50,8 @@ class Users:
         self.legacy = token_hash(legacy_token) \
             if legacy_token else ""
         self._lock = threading.Lock()
-        self._mtime = -1.0
+        self._stamp = None  # (mtime_ns, size) loaded
+        self._error = ""  # last reload error, reported once
         self._by_hash: dict[str, tuple[str, str]] = {}
         if path is not None:
             self._reload()
@@ -60,8 +61,9 @@ class Users:
         return self.path is None and not self.legacy
 
     def _reload(self) -> None:
-        mtime = self.path.stat().st_mtime
-        if mtime == self._mtime:
+        st = self.path.stat()
+        stamp = (st.st_mtime_ns, st.st_size)
+        if stamp == self._stamp:
             return
         data = json.loads(
             self.path.read_text(encoding="utf-8"))
@@ -81,7 +83,7 @@ class Users:
                 continue
             table[digest.lower()] = (name, role)
         self._by_hash = table
-        self._mtime = mtime
+        self._stamp = stamp
 
     def lookup(self, token: str) -> tuple[str, str] | None:
         """Return (name, role) for a token or None."""
@@ -98,6 +100,17 @@ class Users:
         with self._lock:
             try:
                 self._reload()
+                self._error = ""
+            except FileNotFoundError:
+                self._by_hash, self._stamp = {}, None
+                self._report("users file missing: all tokens "
+                             "refused until it is back")
             except (OSError, ValueError) as e:
-                print(f"users file not reloaded: {e}")
+                self._report(f"users file not reloaded: {e}")
             return self._by_hash.get(digest)
+
+    def _report(self, message: str) -> None:
+        """Print a reload problem once, not per request."""
+        if message != self._error:
+            print(message)
+            self._error = message

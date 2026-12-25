@@ -13,19 +13,28 @@ workflow are described in MANUAL.md.
 | `vcs-server.py` | Server entry point |
 | `vcsstore.py` | Repository archive storage |
 | `vcsauth.py` | Users file and roles |
+| `vcsntfy.py` | Push notifications (ntfy) |
 | `vcsvalid.py` | Push integrity checks |
 | `vcsops.py` | Locks, archive cache, push checks |
+| `vcsidx.py` | Compact object index (cache) |
+| `vcshidx.py` | File history index cache |
 | `vcspack.py` | Objects to send (negotiation) |
 | `vcsweb.py` | Web UI pages |
 | `vcshist.py` | History and diffs (web UI) |
 | `vcs_export.py` | Export a commit (offline) |
+| `vcsprog.py` | Progress bar (client, export) |
 | `vcssig.py` | Ctrl+C, signals, Esc key |
+| `vcsstart.py` | Ctrl+C while a tool starts |
 | `vcsmd.py` | Markdown renderer (web UI) |
 | `MANUAL.md` | Shown at `/manual` |
 | `users.json` | Users file (any name, `-u`) |
+| `notify.json` | Notification settings |
+| | (any name, `--notify`) |
 | `<storage>/<repo>.zip` | One repository |
 | `<storage>/<repo>.zip.journal` | Undo data of an |
 | | interrupted push |
+| `<storage>/<repo>.zip.idx` | File history index |
+| | (a cache: may be deleted) |
 
 All `*.py` files must be copied together when the
 server is installed or upgraded.
@@ -43,9 +52,17 @@ python3 -u vcs-server.py -p 42000 \
 ```
 
 * `-u` turns on per-user tokens and roles.
+* `--notify FILE` reports pushes to ntfy (see *Push
+  notifications* below).
 * `--cert`/`--key` turn on HTTPS. Without TLS the
   tokens travel in plain text: use plain HTTP only
   on a trusted LAN.
+* `--max-conn N` (default 64) caps connections
+  served at once: more get 503 (over TLS they are
+  closed). An idle connection is dropped after
+  300 s.
+* `--max-unpacked MB` (default 16384) caps the data
+  the objects of one push unpack to (413 if more).
 * `python3 -u` makes log lines (for example "users
   file not reloaded") appear at once when the output
   goes to a service log.
@@ -85,6 +102,160 @@ Restart=on-failure
 WantedBy=multi-user.target
 ```
 
+### Push notifications (ntfy)
+
+With `--notify FILE` the server reports every push to
+an [ntfy](https://ntfy.sh) server, to be read on a
+phone, in a browser or by a script:
+
+```
+python3 -u vcs-server.py -p 42000 \
+    -s /srv/vcs/storage -u /srv/vcs/users.json \
+    --notify /srv/vcs/notify.json
+```
+
+The start banner then says
+`Notifications: ntfy on (<file>)`, or `off (<file>:
+disabled)`, `missing` or `invalid`. Under
+systemd add the option to `ExecStart`, then run
+`systemctl daemon-reload` and restart the service.
+
+#### 1. ntfy user and token
+
+On the ntfy host, with access control turned on in
+`/etc/ntfy/server.yml` (`auth-file`, and
+`auth-default-access: "deny-all"`):
+
+```
+ntfy user add vcs
+ntfy access vcs 'developers_vcs_*' wo
+ntfy token add vcs
+```
+
+The first command asks for a password, the last one
+prints the token (`tk_...`). The user `vcs` can only
+publish (`wo`). Replace `developers` with your
+`prefix`. Readers get their own user:
+
+```
+ntfy user add alice
+ntfy access alice 'developers_vcs_*' ro
+```
+
+#### 2. notify.json
+
+```json
+{
+  "enabled": true,
+  "url": "http://127.0.0.1:2586",
+  "token": "tk_...",
+  "prefix": "developers",
+  "web_url": "https://developers.com.ua:42000"
+}
+```
+
+| Field | Meaning |
+| :--- | :--- |
+| `enabled` | `true` or `false` |
+| `url` | ntfy base URL (`http` or `https`), |
+| | as seen from the vcs server; required |
+| `token` | Access token; optional |
+| `prefix` | Start of the topic names; required, |
+| | 1-32 of letters, digits, `-`, `_` |
+| `web_url` | Base URL of the web UI; optional. |
+| | A tap on the notification opens the |
+| | commit page of the new HEAD |
+
+* The file holds a secret: make it readable only by
+  the server account (`chmod 600`).
+* It is re-read at the next push after it changes: no
+  restart is needed, also to turn notifications off.
+* A missing file, or `"enabled": false`, means off.
+* An invalid file also means off; the server prints
+  one `notify:` line per change of the file.
+
+#### 3. Topics and messages
+
+Each push goes to two topics with the same message:
+
+| Topic | Content |
+| :--- | :--- |
+| `<prefix>_vcs_alert_<repo>` | One repository |
+| `<prefix>_vcs_alerts` | All repositories |
+
+Characters other than letters, digits, `-` and `_`
+become `_`, and a topic is cut to 64 characters: the
+repository `my.proj` has the topic
+`developers_vcs_alert_my_proj`.
+
+* Title: `<user> → <repo>`, with ` (force)` when a
+  forced push rewrote the history. In the open mode
+  the user is the author of the new HEAD.
+* Text: one line per new commit, newest first:
+  `[<hash>] <first line of the message>`, with the
+  author in parentheses if it is not the user.
+* At most 20 commits are listed, then "... and N
+  more" ("... and more" if over 1000 are new). A line
+  is cut to 72 characters of the commit message.
+* After a forced push only commits that were not in
+  the old history are listed. A reset to an older
+  commit says "HEAD reset to [<hash>]".
+* Sent only when a push moves HEAD: `vcs gc` and a
+  push with nothing new send nothing.
+* Sending is done in the background (timeout 10 s):
+  it never delays or fails a push. There is no retry
+  and no queue; a message is lost if ntfy is down or
+  the server stops while sending it.
+* Redirects are not followed: give the final URL.
+
+#### 4. Subscribe on a phone
+
+1. Install the ntfy app (Android or iOS).
+2. In the app settings add the user (server URL, user
+   name, password).
+3. Add a subscription: topic
+   `developers_vcs_alerts` (everything) or
+   `developers_vcs_alert_<repo>`; choose "Use another
+   server" and give the public URL of your ntfy.
+
+The phone needs a URL it can reach, which may differ
+from `url` in notify.json. For instant delivery on
+iOS a self-hosted ntfy also needs
+`upstream-base-url: "https://ntfy.sh"` in its
+`server.yml`.
+
+#### 5. Troubleshooting
+
+Test ntfy and the token from the vcs server host:
+
+```
+curl -H "Authorization: Bearer tk_..." \
+    -d test http://127.0.0.1:2586/developers_vcs_alerts
+```
+
+Errors go to the server stderr as lines starting with
+`notify:` (the token is never printed). Under
+systemd:
+
+```
+journalctl -u vcs | grep notify:
+```
+
+(use the name of your unit).
+
+| Line contains | Cause |
+| :--- | :--- |
+| `HTTP Error 401` | Wrong or expired token |
+| `HTTP Error 403` | No write access to the topic |
+| `HTTP Error 30x` | `url` redirects (often http |
+| | to https) |
+| `urlopen error` | ntfy is down, or bad `url` |
+| the file path | notify.json is invalid |
+
+No line and no message: check that the banner shows
+`Notifications: ntfy on`, that the
+push moved HEAD, and the topic name in the app.
+
 ---
 
 ## 3. Access Modes
@@ -104,9 +275,20 @@ a single-user setup on a trusted machine.
 The `/` dashboard and `/manual` are always public.
 The web UI pages `/repo`, `/blob`, `/history`,
 `/commit` and `/snapshot` need a token unless
-`--public-ui` is given. A web browser cannot send a
-Bearer token by itself, so in practice the web UI is
-used with `--public-ui`; the API stays protected.
+`--public-ui` is given.
+
+Browser login: a protected page makes the browser ask
+for a name and a password. Enter the user name and,
+as the password, that user's token (for the `-t`
+secret the name is `admin`). The role must be `read`
+or higher. A name containing `:` cannot log in this
+way.
+
+* There is no logout: close the browser.
+* Over plain HTTP the token travels in clear text
+  (Base64 is not encryption): use HTTPS.
+* The API (client commands) accepts only the Bearer
+  token, never the browser login.
 
 ---
 
@@ -117,9 +299,10 @@ used with `--public-ui`; the API stays protected.
 | Role | Can do |
 | :--- | :--- |
 | `read` | clone, pull, `vcs repos`, web UI |
-| `write` | `read` + push (also `push --force`) |
-| | and create new repositories |
-| `admin` | `write` + `gc`; no author check |
+| `write` | `read` + push and create new |
+| | repositories |
+| `admin` | `write` + `gc`, `push --force` that |
+| | overwrites history; no author check |
 
 Roles are global: a role applies to every
 repository on the server.
@@ -140,15 +323,19 @@ repository on the server.
 * Only the SHA-256 of a token is stored; the token
   itself is known only to its owner.
 * The file is re-read on the next request after its
-  modification time changes: no restart is needed.
+  modification time or size changes: no restart is
+  needed.
 * A bad record (unknown role, hash not 64 hex
   digits, record not an object) is skipped with
   "users file: bad record '<name>' skipped"; the
   other users keep working. If the whole file is
   invalid (bad JSON, not an object), the server keeps
   the previous users and prints "users file not
-  reloaded: <reason>". At start an invalid file stops
-  the server with an error.
+  reloaded: <reason>" once. At start an invalid
+  file stops the server with an error.
+* If the file is deleted, every token is refused
+  (401) until it is back; the server prints "users
+  file missing" once.
 * Keep the file readable only by the server account
   (`chmod 600`).
 
@@ -163,7 +350,14 @@ repository on the server.
 2. Add `"name": {"token_sha256": "<hex>", "role":
    "write"}` to the users file.
 3. Give `<token>` to the user over a private
-   channel. The user runs:
+   channel. To clone, the user sets it in the
+   `VCS_TOKEN` environment variable (Windows:
+   `set VCS_TOKEN=<token>`):
+   ```
+   VCS_TOKEN=<token> vcs clone <url>
+   ```
+   Then, inside the clone (which does not save the
+   token), the user runs:
    ```
    vcs token <token>
    vcs user name
@@ -229,14 +423,16 @@ the dashboard `/`.
 
 Rename `<name>.zip` (and `<name>.zip.journal` if it
 exists) in the storage dir while no one pushes to
-it. Users then run `vcs remote <new url>`.
+it; delete `<name>.zip.idx` (rebuilt when needed).
+Users then run `vcs remote <new url>`.
 
 ### Delete
 
 Move `<name>.zip` out of the storage dir (keep it
-as a backup). Pushes running at that moment may
-fail; the next `vcs push` to the old URL creates a
-new, empty repository.
+as a backup) and delete `<name>.zip.idx`. Pushes
+running at that moment may fail; the next
+`vcs push` to the old URL creates a new, empty
+repository.
 
 ### Back up
 
@@ -250,14 +446,17 @@ python3 -m zipfile -t backup/proj.zip
 
 Copy `<name>.zip.journal` too if it exists: it is
 needed to roll back an interrupted push.
+`<name>.zip.idx` need not be backed up: the server
+rebuilds it from the archive (a large history takes
+a while on the first web page of the repository).
 
 ### Restore
 
 Stop the server, put `<name>.zip` back and start
 the server. A client whose history contains the
 backup HEAD brings the newer commits back with
-`vcs push`; if the histories differ, with
-`vcs push --force`.
+`vcs push`; if the histories differ, an admin
+with `vcs push --force`.
 
 ### Export a commit
 
@@ -279,6 +478,9 @@ python3 vcs_export.py <storage>/proj.zip out 3f96f0b4
   number, 130 after Ctrl+C).
 * Every path and every file hash is checked; a
   damaged archive gives an error (exit code 1).
+* On a terminal a progress bar (files and bytes
+  written) is shown on stderr; `VCS_PROGRESS=0`
+  turns it off, `VCS_PROGRESS=1` forces it on.
 * The archive is never changed. If a crash left
   `proj.zip.journal`, the state before the
   interrupted push is exported.
@@ -288,8 +490,10 @@ python3 vcs_export.py <storage>/proj.zip out 3f96f0b4
 
 ### Force push
 
-`vcs push --force` by any `write` user replaces the
-server history with the user's history. Commits
+`vcs push --force` by an `admin` replaces the
+server history with the user's history (a `write`
+user gets 403; `--force` of a plain fast-forward
+push is allowed to all). Commits
 that exist only on the server stay in the archive
 (unreachable) until the next `gc`; until then they
 can be recovered from a backup or from another
@@ -322,9 +526,10 @@ be deleted; `-f` overrides this.
 * An interrupted push is rolled back automatically
   at the next start (see section 2).
 * If an archive is not a valid ZIP, the dashboard
-  shows "Corrupted archive" and `info` returns
-  `500`. Restore it from a backup, or move it away
-  and let a user with a full history run
+  shows "Corrupted archive", `/repos` shows head
+  "damaged" and the API returns `500` "archive is
+  damaged". Restore it from a backup, or move it away
+  and let an admin with a full history run
   `vcs push --force`.
 * Users can check their local copy with
   `vcs fsck`.
@@ -349,8 +554,8 @@ archives of older versions are read as they are.
   a shared network.
 * Use HTTPS (`--cert`, `--key`) when the network is
   not trusted.
-* Give `write` only to people who may rewrite
-  history (`push --force`), `admin` only to people
-  who may run `gc`.
+* Give `write` only to people who may push,
+  `admin` only to people who may rewrite history
+  (`push --force`, `gc`).
 * Revoke tokens of people who leave (section 4).
 * Back up the storage dir regularly (section 5).

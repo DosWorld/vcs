@@ -16,32 +16,17 @@ It consists of two standalone tools:
 * **No Staging Area:** Scans the workspace directly on `status`, `diff`, and `commit`—no `git add` required.
 * **Linear History:** No branches; `vcs pull` automatically rebases local commits onto remote `HEAD` with 3-way merge conflict resolution.
 * **Single-File ZIP Storage:** Server repositories are self-contained `<repo>.zip` files, making backups and migrations as simple as copying a file.
+* **Push Notifications:** Optionally report every push to an
+  [ntfy](https://ntfy.sh) server (`vcs-server --notify`), with a
+  topic per repository and one for all of them.
 * **Built-in Web UI:** Browse files, view commit diffs, inspect file history, and download snapshots out of the box.
 * **Crash-Safe & Secure:** Atomic writes, hash verification (SHA-256 + zlib), token authentication, role-based access (`read`, `write`, `admin`), and optional TLS.
 
 ## Installation
 
-Keep `vcs`, `vcs-server`, and all `vcs*.py` modules in the same directory.
-
-### Linux & macOS
-
-```bash
-chmod +x vcs vcs-server
-sudo mkdir -p /usr/local/lib/vcs
-sudo cp vcs vcs-server vcs*.py /usr/local/lib/vcs/
-sudo ln -s /usr/local/lib/vcs/vcs /usr/local/bin/vcs
-sudo ln -s /usr/local/lib/vcs/vcs-server /usr/local/bin/vcs-server
-```
-
-### Windows
-
-1. Place all files into a folder (e.g., C:\Tools\vcs) and add it to your system PATH.
-2. Create vcs.bat and vcs-server.bat wrappers in the same folder:
-
-```bash
-@echo off
-python "%~dp0vcs" %*
-```
+Keep all `*.py` files of the project in one folder
+(Python 3.9+). Wrappers: `vcs.sh` (macOS, Linux), `vcs.cmd`
+(Windows). Steps and upgrade: MANUAL.md, section 2.
 
 ## Quick Start
 

@@ -29,16 +29,27 @@ class Interrupted(KeyboardInterrupt):
         self.signum = signum
 
 
+def _ignored_at_start() -> set[int]:
+    """SIGINT and SIGHUP ignored when the process began:
+    a job started with '&' by a script, nohup. Read at
+    import, before any handler is installed."""
+    return {sig for sig in (getattr(signal, n, None)
+                            for n in ("SIGINT", "SIGHUP"))
+            if sig is not None and
+            signal.getsignal(sig) == signal.SIG_IGN}
+
+
+_IGNORED = _ignored_at_start()
+
+
 def stop_signals() -> list[int]:
-    """The stop signals of this platform; SIGHUP only
-    if not ignored (nohup)."""
+    """The stop signals of this platform, but not those
+    ignored at start (the parent's choice is kept)."""
     out = []
     for name in ("SIGINT", "SIGTERM", "SIGBREAK", "SIGHUP"):
         sig = getattr(signal, name, None)
-        if sig is None or (name == "SIGHUP" and
-                           signal.getsignal(sig) == signal.SIG_IGN):
-            continue
-        out.append(sig)
+        if sig is not None and sig not in _IGNORED:
+            out.append(sig)
     return out
 
 
@@ -54,6 +65,13 @@ def _raise_once(signum, frame):
     are ignored, so cleanup is not broken."""
     on_stop(signal.SIG_IGN)
     raise Interrupted(signum)
+
+
+def finished() -> None:
+    """The work is over: stop signals are ignored while
+    Python exits (one raised now would print a
+    traceback from its thread shutdown)."""
+    on_stop(signal.SIG_IGN)
 
 
 def raise_on_stop() -> None:
