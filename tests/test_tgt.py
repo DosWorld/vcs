@@ -19,6 +19,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 
 import srvutil  # noqa: E402,F401  (no VCS_PROGRESS)
 import vcsrepo  # noqa: E402
+from wcutil import commit_of, track  # noqa: E402
 
 CLI = str(ROOT / "vcs-cli.py")
 
@@ -46,6 +47,7 @@ class Target(unittest.TestCase):
 
     def test_interrupted_then_finished_by_cli(self):
         Path("old").write_bytes(b"to delete")
+        before = track()
         real = vcsrepo.checkout_object
         calls = []
 
@@ -59,7 +61,7 @@ class Target(unittest.TestCase):
             with self.assertRaises(KeyboardInterrupt):
                 vcsrepo.materialize(self.tree, self.head)
         self.assertTrue(vcsrepo.TARGET_FILE.exists())
-        self.assertEqual(vcsrepo.get_head(), "")
+        self.assertEqual(vcsrepo.get_head(), before)
         out = subprocess.run(
             [sys.executable, CLI, "status"],
             capture_output=True, text=True).stdout
@@ -82,6 +84,7 @@ class Target(unittest.TestCase):
     def test_dir_of_tracked_files_becomes_file(self):
         Path("f0").mkdir()
         Path("f0/x").write_bytes(b"tracked, deleted")
+        track()
         vcsrepo.materialize(self.tree, self.head)
         self.assertEqual(self.files(), sorted(self.tree))
 
@@ -106,9 +109,23 @@ class Target(unittest.TestCase):
             self.assertFalse(ign(name), name)
         self.assertEqual(ign("X.LOG"), os.name == "nt")
 
+    def test_ignore_paths(self):
+        """Task 119: a pattern with '/' is a path from the
+        root; without '/' a name anywhere."""
+        Path(".myvcsignore").write_text(
+            "docs/out\nsrc/*.gen\n/top.txt\nlocal.cfg\n")
+        for f in ("docs/out/a", "other/docs/out/b",
+                  "src/x.gen", "src/x.c", "top.txt",
+                  "sub/top.txt", "sub/local.cfg"):
+            Path(f).parent.mkdir(parents=True, exist_ok=True)
+            Path(f).write_text(f)
+        self.assertEqual(sorted(vcsrepo.scan_workspace()),
+                         [".myvcsignore", "other/docs/out/b",
+                          "src/x.c", "sub/top.txt"])
+
     def test_cleanup_only_parents_of_deleted(self):
-        vcsrepo.materialize({"a/b/f": self.tree["f0"],
-                             "g": self.tree["f1"]})
+        first = {"a/b/f": self.tree["f0"], "g": self.tree["f1"]}
+        vcsrepo.materialize(first, commit_of(first))
         Path("empty_mine").mkdir()
         vcsrepo.materialize({"g": self.tree["f1"]},
                             current=vcsrepo.scan_workspace())
@@ -141,7 +158,7 @@ class Target(unittest.TestCase):
         Path("f3").write_bytes(b"edited by the user")
         r = self.cli("status")
         self.assertEqual(r.returncode, 1)
-        self.assertIn("mine.txt", r.stdout)
+        self.assertNotIn("mine.txt", r.stdout)  # untracked
         self.assertIn("f3", r.stdout)
         self.assertEqual(Path("f3").read_bytes(),
                          b"edited by the user")

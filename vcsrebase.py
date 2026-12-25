@@ -109,7 +109,10 @@ def _rebase_run(state: dict) -> None:
                   "then pull again.")
             sys.exit(1)
         if conflicts:
+            tree = {p: hash_and_store(v) if isinstance(v, bytes)
+                    else v for p, v in tree.items()}
             state["conflicts"] = conflicts
+            state["merged"] = store_tree(tree)
             _save_rebase(state)
             materialize(tree, state["cur"])
             print(f"Conflict in {state['todo'][0][:8]} "
@@ -131,7 +134,8 @@ def _rebase_run(state: dict) -> None:
 
 def _abort(state: dict) -> None:
     """Back to the state before the pull."""
-    materialize(commit_tree(state["orig"]), state["orig"])
+    materialize(commit_tree(state["orig"]), state["orig"],
+                overwrite=True)
     REBASE_FILE.unlink()
     print(f"Pull aborted, HEAD -> {state['orig'][:8]}.")
 
@@ -145,11 +149,43 @@ def _has_markers_file(rel: str) -> bool:
     return has_markers(text)
 
 
+def _resolved(state: dict) -> dict:
+    """The files of the conflict checkout as the user
+    left them; untracked files are not swept in (an old
+    REBASE without "merged": every file)."""
+    files = snapshot_tree()
+    merged = load_tree(state.get("merged", ""))
+    if merged is None:
+        return files
+    return {p: sha for p, sha in files.items()
+            if p in merged}
+
+
+def _load_rebase() -> dict:
+    """The REBASE state; exits if it is damaged."""
+    try:
+        state = json.loads(REBASE_FILE.read_text(
+            encoding="utf-8"))
+        ok = isinstance(state["orig"], str) and \
+            isinstance(state["cur"], str) and \
+            isinstance(state["todo"], list) and \
+            isinstance(state["conflicts"], list)
+    except (OSError, ValueError, KeyError, TypeError):
+        ok = False
+    if not ok:
+        print(f"Error: {REBASE_FILE} is damaged. Delete it, "
+              "then 'vcs reset --hard <commit>' to the commit "
+              f"you want (HEAD is {get_head()[:12] or 'empty'}"
+              ").")
+        sys.exit(1)
+    return state
+
+
 def rebase_resume(abort: bool) -> None:
     if not REBASE_FILE.exists():
         print("No pull rebase in progress.")
         return
-    state = json.loads(REBASE_FILE.read_text(encoding="utf-8"))
+    state = _load_rebase()
     if abort:
         _abort(state)
         return
@@ -168,5 +204,5 @@ def rebase_resume(abort: bool) -> None:
     if state["conflicts"]:
         commit = load_commit(state["todo"][0])
         _rebase_commit(state, commit,
-                       store_tree(snapshot_tree()))
+                       store_tree(_resolved(state)))
     _rebase_run(state)

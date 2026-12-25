@@ -31,7 +31,7 @@ from vcsrebase import rebase_resume, rebase_start
 from vcsrepo import (HEAD_FILE, OBJECTS_DIR, REBASE_FILE,
                      TAGS_DIR, TARGET_FILE, VCS_DIR, atomic_write_text,
                      cleanup_empty_dirs, commit_tree,
-                     fetch_objects, get_head, get_remote,
+                     fetch_objects, get, get_head, get_remote,
                      get_user, http_read, is_ancestor, is_commit_obj,
                      load_commit, load_config, load_tree,
                      lock_repo,
@@ -127,7 +127,8 @@ Daily Workflow:
 History & Rollback:
   reset [--soft|--mixed|--hard] [<commit>]   Reset to <commit>; none: HEAD
                             (--hard: the server HEAD)
-  checkout [-f] <hash>      Restore workspace files to a specific commit (6+ chars)
+  checkout [-f] <commit>    Restore workspace files to a commit
+                            (<commit>: a tag or 4+ hash chars)
   undo [-f]                 Revert the last commit and restore previous files
   tag [-f] [<name> [<commit>]]  List or create tags (-f: move)
 
@@ -246,20 +247,34 @@ def server_error(e: urllib.error.HTTPError) -> str:
     return msg
 
 
+def network_reason(e: urllib.error.URLError) -> str:
+    """Why a request failed, in a few words."""
+    import http.client
+    reason = e.reason
+    if isinstance(reason, http.client.RemoteDisconnected):
+        return ("server closed the connection (check the "
+                "server log)")
+    return str(reason) or type(reason).__name__
+
+
 def cmd_repos(server_url: str):
     base = server_url.rstrip("/")
     req = make_request(f"{base}/repos")
     try:
-        data = json.loads(http_read(req, 30).decode("utf-8"))
-    except json.JSONDecodeError:
-        print("Error: server returned invalid JSON (check URL/token).")
-        sys.exit(1)
-
-    if not data.get("repos"):
+        data = json.loads(get(req, 30).decode("utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        data = None
+    repos = data.get("repos") if isinstance(data, dict) else None
+    if not isinstance(repos, list) or not all(
+            isinstance(r, dict) and isinstance(r.get("name"), str)
+            and isinstance(r.get("head"), str) for r in repos):
+        fail("Error: unexpected answer from the server "
+             "(check the URL and token).")
+    if not repos:
         print("No repositories found on the server.")
         return
     print("Repositories on server:")
-    for r in data["repos"]:
+    for r in repos:
         print(f"  - {r['name']} (HEAD: {r['head']})")
 
 
@@ -271,6 +286,9 @@ def cmd_clone(repo_url: str, target_dir: str | None = None):
         sys.exit(1)
     dest = Path(target_dir or repo_name)
 
+    if dest.exists() and not dest.is_dir():
+        fail(f"Error: '{dest}' exists and is not a "
+             "directory.")
     if dest.exists() and any(dest.iterdir()):
         print(f"Error: directory '{dest}' already exists and is not empty.")
         sys.exit(1)
@@ -580,7 +598,8 @@ def cmd_reset(mode: str = "mixed",
             print(f"HEAD reset to {target_sha[:12]}")
         return
 
-    materialize(commit_tree(target_sha), target_sha)
+    materialize(commit_tree(target_sha), target_sha,
+                overwrite=True)
     print(f"HEAD reset to {target_sha[:12]} (working tree updated)")
 
 
@@ -595,7 +614,7 @@ def cmd_checkout(commit_hash: str, force: bool = False):
         fail("Error: commit not found or hash is ambiguous.")
     tree = commit_tree(full_hash)
     current = require_clean("checkout", force)
-    materialize(tree, full_hash, current)
+    materialize(tree, full_hash, current, overwrite=force)
     print(f"Checked out {full_hash[:8]}: "
           f"{load_commit(full_hash).get('message', '')}")
 
@@ -613,12 +632,15 @@ def cmd_undo(force: bool = False):
         fail("Error: HEAD is corrupted.")
     parent = commit.get("parent", "")
 
+    msg = commit.get("message", "")
+    materialize(commit_tree(parent), parent, current,
+                overwrite=force)
     if not parent:
-        materialize({}, "", current)
-        print(f"Undid initial commit {head[:8]} ('{commit.get('message', '')}'). History is now empty.")
+        print(f"Undid initial commit {head[:8]} ('{msg}'). "
+              "History is now empty.")
     else:
-        print(f"Undoing commit {head[:8]} ('{commit.get('message', '')}')...")
-        cmd_checkout(parent, force=True)
+        print(f"Undid commit {head[:8]} ('{msg}'); HEAD -> "
+              f"{parent[:8]}.")
 
 
 def _tags() -> dict[str, str]:
@@ -684,6 +706,9 @@ def cmd_push(force: bool = False, dry_run: bool = False):
         print("Error: local history is corrupted (missing objects). Run 'vcs fsck'.")
         sys.exit(1)
 
+    if not missing and remote_head == local_head:
+        print("Everything up to date.")
+        return
     if dry_run:
         print(f"Would push {len(missing)} objects, HEAD -> {local_head[:8]}")
         return
@@ -783,7 +808,7 @@ def server_target() -> str:
     except urllib.error.HTTPError:
         raise
     except urllib.error.URLError as e:
-        fail(f"Network error: {e.reason}\n"
+        fail(f"Network error: {network_reason(e)}\n"
              "reset --hard resets to the server HEAD; offline,"
              " pass a commit: 'vcs reset --hard <hash>'.")
     if not head:
@@ -853,14 +878,15 @@ def cmd_gc(keep_last: int = 0, dry_run: bool = False,
     res = json.loads(http_read(req, 300).decode("utf-8"))
 
     info = remote_info(remote, objects=True)
-    stale = _gc_sync(remote, info, current)
+    stale = _gc_sync(remote, info, current, force)
     print(
         f"GC complete: server removed {res.get('removed', 0)} objects (kept {res.get('kept', 0)}), "
         f"local removed {len(stale)} objects."
     )
 
 
-def _gc_sync(remote: str, info: dict, current: dict) -> set:
+def _gc_sync(remote: str, info: dict, current: dict,
+             force: bool = False) -> set:
     """Make the local copy match the server after its gc:
     fetch, check out the new HEAD, then delete what it
     no longer has. Deleting last: if interrupted, HEAD
@@ -869,7 +895,8 @@ def _gc_sync(remote: str, info: dict, current: dict) -> set:
     fetch_objects(remote, sorted(valid - local_objects()))
     new_head = info["head"]
     if new_head:
-        materialize(commit_tree(new_head), new_head, current)
+        materialize(commit_tree(new_head), new_head, current,
+                    overwrite=force)
     else:
         atomic_write_text(HEAD_FILE, new_head)
     stale = local_objects() - valid
@@ -1097,14 +1124,13 @@ def main() -> None:
         print(f"\nOperation cancelled ({vcssig.describe(e)}). "
               "Local state preserved.")
         sys.exit(vcssig.exit_code(e))
-    except ConnectionResetError:  # also RemoteDisconnected
-        print("Error: server closed connection unexpectedly (check server logs or corrupted archive).")
-        sys.exit(1)
     except urllib.error.HTTPError as e:
         fail(server_error(e))
     except urllib.error.URLError as e:
-        print(f"Network error: {e.reason}")
-        sys.exit(1)
+        fail(f"Network error: {network_reason(e)}")
+    except OSError as e:  # disk full, access denied...
+        where = f": {e.filename}" if e.filename else ""
+        fail(f"Error: {e.strerror or e}{where}")
 
 
 if __name__ == "__main__":

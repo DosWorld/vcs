@@ -112,7 +112,7 @@ class Packs(unittest.TestCase):
             self.assertEqual(
                 (self.dir / "dst" / name).read_bytes(), data)
         out = self.vcs(src, "push")
-        self.assertIn("Push complete: 0 objects", out)
+        self.assertIn("Everything up to date.", out)  # task 115
 
     def test_objects_keep_head_and_resume(self):
         src = self.work("res")

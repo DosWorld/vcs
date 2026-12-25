@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import vcsrepo  # noqa: E402
+from wcutil import track  # noqa: E402
 
 
 def age(path: str, seconds: int = 60) -> None:
@@ -116,6 +117,7 @@ class Index(unittest.TestCase):
         may hold zeros with the right size and time)."""
         tree = {"x/y": vcsrepo.hash_and_store(b"y"),
                 "a": vcsrepo.hash_and_store(b"new a")}
+        track()  # a and b tracked: b is deleted
         with mock.patch.object(vcsrepo.StatCache, "RACY_NS", 0):
             vcsrepo.materialize(tree)
             got, seen = self.reads()

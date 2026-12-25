@@ -1,3 +1,13 @@
+2026-12-25 [docs] README and MANUAL updated to tasks 112-120.
+2026-12-25 [120] Commits named by tag or 4+ hash chars.
+2026-12-25 [119] .myvcsignore: patterns with '/' match paths.
+2026-12-25 [118] repos: odd server answer reported.
+2026-12-25 [117] Damaged REBASE: message, no traceback.
+2026-12-25 [116] GET requests retried like POST.
+2026-12-25 [115] Push with nothing new: Everything up to date.
+2026-12-25 [114] Untracked files kept by checkout/pull/reset.
+2026-12-25 [113] Client: disk and access errors in one line.
+2026-12-25 [112] Client: network timeout is an error, no trace.
 2026-12-25 [111] Ctrl+C at start or end of a tool: no traceback.
 2026-12-25 [110] SIGINT ignored at start stays ignored.
 2026-12-25 [109] Markdown speed test: relative, not wall time.

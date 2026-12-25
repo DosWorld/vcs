@@ -33,6 +33,12 @@ standalone executables:
   detecting new, modified, and deleted files. Because there is no
   index, `vcs reset --soft` and `vcs reset --mixed` only move
   `HEAD`; use `vcs reset --hard` to also rewrite workspace files.
+  A file that is not in `HEAD` is *untracked*: `commit` takes it
+  (every file that is not ignored), while `checkout`, `undo`,
+  `pull` and `reset --hard` leave it in place, as Git does.
+  Only one in the way of a file of the target commit stops
+  `checkout`, `undo` and `pull` (they list it and change
+  nothing); `-f` and `reset --hard` overwrite it.
 * **No Branches:** History is linear. Each commit points to a
   single `parent`. Use tags to mark important commits. When
   several users commit in parallel, `vcs pull` rebases local
@@ -301,6 +307,9 @@ users can be added without a restart.
 
 ### Daily Workflow
 
+A `<commit>` is a tag name or a hash prefix of at least 4
+characters (unique among the commits; a tag wins).
+
 * `vcs status [-s]`: Lists `[new]`, `[modified]`, and `[deleted]`
   files compared to `HEAD`, with per-category counts.
   `-s`/`--short` prints `A`/`M`/`D` prefixes for scripting.
@@ -327,16 +336,18 @@ users can be added without a restart.
   `--soft`/`--mixed` keep the current `HEAD`.
   `--soft`/`--mixed` only move `HEAD` (no staging area exists);
   `--hard` also overwrites workspace files to match the target
-  commit's tree, deleting files not present there. Empty
+  commit's tree, deleting tracked files not present there
+  (untracked files are kept, see *No Staging Area*). Empty
   directories are removed, but directories present in the target
   tree are preserved.
-* `vcs checkout [-f] <hash>`: Restores workspace files to a
-  specific commit (6+ character hash prefix) and removes empty
-  folders. Refuses to run over uncommitted changes unless
+* `vcs checkout [-f] <commit>`: Restores workspace files to a
+  specific commit and removes empty
+  folders. Refuses to run over uncommitted changes (changed or
+  deleted tracked files) or an untracked file in the way unless
   `-f`/`--force`.
 * `vcs undo [-f]`: Reverts the last commit (`HEAD`) and restores
   files to its parent commit. Refuses to run over uncommitted
-  changes unless `-f`/`--force`.
+  changes or an untracked file in the way unless `-f`/`--force`.
 * `vcs tag [-f] [<name> [<commit>]]`: Without arguments: lists
   all tags. With `<name>`: creates a tag at `<commit>` (or at
   `HEAD` if omitted); an existing tag is moved only with `-f`.
@@ -373,9 +384,10 @@ after SIGTERM, 149 after Ctrl+Break).
   behind, fast-forwards to remote `HEAD`; if both sides have new
   commits, rebases the local commits on top of remote `HEAD` with
   a three-way file merge. Refuses to run over uncommitted
-  changes. `--dry-run` reports how many objects would be
-  downloaded. Does not update `HEAD` if any objects are missing
-  or the archive is invalid.
+  changes or an untracked file in the way of a pulled file
+  (commit or move it); other untracked files stay. `--dry-run`
+  reports how many objects would be downloaded. Does not update
+  `HEAD` if any objects are missing or the archive is invalid.
 * `vcs pull --continue`: After fixing conflict markers, records
   the resolved commit and replays the remaining local commits.
 * `vcs pull --abort`: Cancels a conflicted pull and restores
@@ -455,8 +467,15 @@ build
 ```
 
 Built-in defaults also ignore `.myvcs`, `.git`, `__pycache__`,
-`.DS_Store`, `Thumbs.db`, `node_modules`, `.venv`, `venv`,
-`.idea`, `.vscode`, `*.pyc`, `*.pyo`, `*.log`, and `*.tmp`.
+`.DS_Store`, `Thumbs.db`, `dist`, `build`, `node_modules`,
+`.venv`, `venv`, `.idea`, `.vscode`, `*.pyc`, `*.pyo`, `*.log`
+and `*.tmp`.
+
+A pattern without `/` (`build`, `*.log`) matches a file or
+directory name at any depth. A pattern with `/` matches the
+path from the project root (a leading `/` is optional):
+`docs/out` is only that directory, `src/*.gen` matches files
+under `src/` (`*` also crosses `/`).
 
 Ignore rules apply to untracked files only: a file that is
 already in the repository stays tracked even if it matches a
@@ -495,13 +514,15 @@ vcs push --force
 vcs reset --hard
 ```
 Fetches the server `HEAD` and makes `HEAD` and every tracked
-file equal to it; files not in it are removed. Unpushed commits
-and uncommitted changes are dropped (like `git reset --hard
-origin`). This is the way out when local and server histories
-have no common commit (e.g. after a server import without
-history) or another user's force push replaced the server
-history. Offline, or to reset to the local `HEAD`, pass the
-commit: `vcs reset --hard <hash>`.
+file equal to it; tracked files not in it are removed,
+untracked files are kept (unless the server commit has a file
+of that name). Unpushed commits and uncommitted changes are
+dropped (like `git reset --hard origin`). This is the way out
+when local and server histories have no common commit (e.g.
+after a server import without history) or another user's force
+push replaced the server history. Offline, or to reset to the
+local `HEAD`, pass the commit: `vcs reset --hard <commit>`. Add
+`vcs clean -f` to also delete the untracked files.
 
 ### Move HEAD to an Earlier Commit
 ```bash
@@ -535,6 +556,9 @@ vcs tag
 vcs clean          # list only
 vcs clean -f       # actually delete
 ```
+Untracked files are those not in `HEAD` and not ignored.
+`reset --hard` keeps them; run `clean -f` after it for a working
+copy equal to the commit.
 
 ### Verify a Repository Before Pushing
 ```bash
@@ -586,6 +610,8 @@ run `vcs pull --continue`; or run `vcs pull --abort` to return to
 the state before the pull. While a pull is in conflict, `commit`,
 `push`, `undo`, `gc`, `reset`, `checkout` and `clean -f` are
 refused (the files your commit added look untracked then).
+`pull --continue` records only the files of the conflict
+checkout: a new file you create meanwhile is left untracked.
 Changes touching adjacent lines are treated as conflicts. A file
 changed on one side and deleted on the other, and binary files
 changed on both sides, are reported as conflicts too (the changed

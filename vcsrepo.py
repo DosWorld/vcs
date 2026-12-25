@@ -77,18 +77,32 @@ def get_ignore_set() -> set[str]:
     return ignores
 
 
+def _glob_rx(patterns):
+    """One regex for glob patterns (case-insensitive on
+    Windows, like fnmatch); None if there are none."""
+    return re.compile("|".join(map(fnmatch.translate,
+                                   sorted(patterns))),
+                      re.IGNORECASE if os.name == "nt" else 0) \
+        if patterns else None
+
+
 def ignore_matcher():
-    """ignored(name) -> bool for a file or dir name: an
-    exact name, or one regex for all glob patterns
-    (case-insensitive on Windows, like fnmatch)."""
+    """ignored(name, rel) -> bool for a file or dir: a
+    pattern without '/' is matched against its name
+    (exact or glob), one with '/' against its path from
+    the working copy root (rel, a leading '/' dropped:
+    docs/build, src/*.gen)."""
     ignores = get_ignore_set()
-    exact = {p for p in ignores if not any(c in p for c in "*?[]")}
-    globs = sorted(ignores - exact)
-    rx = re.compile("|".join(map(fnmatch.translate, globs)),
-                    re.IGNORECASE if os.name == "nt" else 0) \
-        if globs else None
-    return lambda name: name in exact or \
-        (rx is not None and rx.match(name) is not None)
+    paths = {p.lstrip("/") for p in ignores if "/" in p}
+    names = ignores - {p for p in ignores if "/" in p}
+    exact = {p for p in names if not any(c in p for c in "*?[]")}
+    name_rx, path_rx = _glob_rx(names - exact), _glob_rx(paths)
+
+    def ignored(name: str, rel: str = "") -> bool:
+        return name in exact or bool(
+            name_rx and name_rx.match(name)) or bool(
+            path_rx and path_rx.match(rel or name))
+    return ignored
 
 
 def iter_workspace_files():
@@ -119,7 +133,7 @@ def iter_workspace_files():
         keep = []
         for d in dirs:
             rel = join(base, d)
-            if base in inside or ignored(d):
+            if base in inside or ignored(d, rel):
                 if rel not in tracked_dirs:
                     continue
                 inside.add(rel)
@@ -127,7 +141,7 @@ def iter_workspace_files():
         dirs[:] = keep
         for name in filenames:
             rel = join(base, name)
-            skip = base in inside or ignored(name)
+            skip = base in inside or ignored(name, rel)
             if not skip or rel in tracked:
                 yield rel, os.path.join(root, name)
 
@@ -656,12 +670,26 @@ def _blocked_dir(tree: dict, current: dict) -> str:
     return ""
 
 
+def _head_tree(current: dict) -> dict:
+    """Tree of HEAD; a damaged one counts every file as
+    tracked (reset --hard must still work)."""
+    try:
+        return commit_tree(get_head())
+    except CorruptObject:
+        return current
+
+
 def materialize(tree: dict, head: str | None = None,
-                current: dict | None = None) -> None:
-    """Make the workspace equal to tree, then set HEAD to
-    head (if not None). Values are blob hashes or raw
-    bytes; unchanged files are skipped. current: a scan
-    just made (require_clean), not repeated. All checks run
+                current: dict | None = None,
+                overwrite: bool = False) -> None:
+    """Make the tracked files equal to tree, then set
+    HEAD to head (if not None). Values are blob hashes or
+    raw bytes; unchanged files are skipped. Untracked
+    files (not in the HEAD tree) stay; one that tree
+    has with other content is replaced only with
+    overwrite (reset --hard, -f), else nothing is
+    changed. current: a scan just made (require_clean),
+    not repeated. All checks run
     before the first change; .myvcs/TARGET (tree +
     head) is written first and removed last, so an
     interrupted run is finished by resume_materialize().
@@ -683,6 +711,18 @@ def materialize(tree: dict, head: str | None = None,
     todo = [(rel, Path(PurePosixPath(rel)), val)
             for rel, val in tree.items()
             if current.get(rel) != val]
+    old = _head_tree(current)
+    clash = sorted(rel for rel, _, _ in todo
+                   if rel in current and rel not in old)
+    if clash and not overwrite:
+        print("Error: untracked files would be overwritten:")
+        for rel in clash[:10]:
+            print(f"  {rel}")
+        if len(clash) > 10:
+            print(f"  ... and {len(clash) - 10} more")
+        print("Move or commit them; or pass -f (pull: "
+              "commit them first). Working copy not changed.")
+        sys.exit(1)
     lost = sorted(rel for rel, _, v in todo
                   if not object_exists(v))
     if lost:
@@ -697,7 +737,8 @@ def materialize(tree: dict, head: str | None = None,
         sys.exit(1)
     atomic_write_text(TARGET_FILE, json.dumps(
         {"tree": store_tree(tree), "head": head}))
-    gone = [rel for rel in current if rel not in tree]
+    gone = [rel for rel in current
+            if rel not in tree and rel in old]
 
     def write(t):
         try:
@@ -771,7 +812,8 @@ def resume_materialize() -> None:
     old = commit_tree(get_head())
     current = scan_workspace()
     changed = sorted(r for r, sha in current.items()
-                     if sha != tree.get(r) and sha != old.get(r))
+                     if (r in tree or r in old) and
+                     sha != tree.get(r) and sha != old.get(r))
     if changed:
         print("Error: a checkout was interrupted and these "
               "files were changed or added since:")
@@ -785,17 +827,21 @@ def resume_materialize() -> None:
               f"{get_head()[:8]}).")
         sys.exit(1)
     print("Finishing an interrupted checkout...")
-    materialize(tree, head, current)
+    materialize(tree, head, current, overwrite=True)
 
 
 def require_clean(op: str, force: bool = False) -> dict:
-    """Exit if the working copy differs from HEAD (unless
-    force); return the scan for materialize()."""
+    """Exit if a tracked file differs from HEAD (unless
+    force); untracked files do not count. Return the
+    scan for materialize()."""
     current = scan_workspace()
-    if not force and current != commit_tree(get_head()):
+    old = commit_tree(get_head())
+    if not force and any(current.get(r) != sha
+                         for r, sha in old.items()):
+        hint = "" if op == "pull" else " (or pass -f)"
         print(f"Error: uncommitted changes; {op} would "
               "overwrite them.\nCommit them, or discard with "
-              "'vcs reset --hard' (or pass --force).")
+              f"'vcs reset --hard'{hint}.")
         sys.exit(1)
     return current
 
@@ -831,7 +877,7 @@ def cleanup_empty_dirs(keep_paths=None, only=None):
         dirs = sorted({d for p in only for d in _parents(p)},
                       key=lambda d: -d.count("/"))
     for rel in dirs:
-        if rel in keep or ignored(rel.rsplit("/", 1)[-1]):
+        if rel in keep or ignored(rel.rsplit("/", 1)[-1], rel):
             continue
         try:
             os.rmdir(rel)  # fails if not empty
@@ -839,10 +885,22 @@ def cleanup_empty_dirs(keep_paths=None, only=None):
             pass
 
 
+MIN_PREFIX = 4  # shortest hash prefix accepted
+
+
 def resolve_commit_prefix(prefix: str) -> str | None:
-    """Resolve a commit hash prefix to a full sha."""
+    """A tag name or a commit hash prefix (MIN_PREFIX+
+    chars) -> the full commit sha; None if not found or
+    ambiguous. A tag wins over a prefix."""
     prefix = prefix.strip()
     if not prefix:
+        return None
+    tag = TAGS_DIR / prefix
+    if not set("/\\:") & set(prefix) and prefix not in (".", "..") \
+            and tag.is_file():
+        sha = tag.read_text(encoding="utf-8").strip()
+        return sha if is_commit_obj(sha) else None
+    if len(prefix) < MIN_PREFIX:
         return None
     if object_exists(prefix) and is_commit_obj(prefix):
         return prefix
@@ -916,9 +974,7 @@ PACK_BYTES = int(os.environ.get("VCS_PACK_MB", "64")) << 20
 def _transient(e: Exception) -> bool:
     if isinstance(e, urllib.error.HTTPError):
         return e.code in (502, 503, 504)
-    import http.client  # loaded by urllib.request
-    return isinstance(e, (urllib.error.URLError, OSError,
-                          http.client.HTTPException))
+    return isinstance(e, urllib.error.URLError)
 
 
 def http_read(req, timeout: float, out=None) -> bytes:
@@ -944,14 +1000,46 @@ def http_read(req, timeout: float, out=None) -> bytes:
                 vcsprog.received(-got)  # a retry counts anew
                 raise
             return b""
-    return vcssig.interruptible(run)
+    import http.client
+    import socket
+    try:
+        return vcssig.interruptible(run)
+    except urllib.error.URLError:
+        raise
+    except (socket.timeout, TimeoutError, ConnectionError,
+            http.client.HTTPException) as e:
+        # raised by the answer, not wrapped by urllib:
+        # a network error like the others (retried)
+        raise urllib.error.URLError(e) from e
+
+
+def _with_retries(send):
+    """send() again on a network error or 502/503/504,
+    RETRIES times in all."""
+    for attempt in range(1, RETRIES + 1):
+        try:
+            return send()
+        except Exception as e:
+            if attempt == RETRIES or not _transient(e):
+                raise
+            if isinstance(e, urllib.error.HTTPError):
+                e.close()  # its socket
+            vcsprog.clear()
+            print(f"Network error ({e}); retry "
+                  f"{attempt}/{RETRIES - 1}...")
+            time.sleep(2 ** attempt)
+
+
+def get(req, timeout: float) -> bytes:
+    """http_read() of a GET request, with retries."""
+    return _with_retries(lambda: http_read(req, timeout))
 
 
 def post(url: str, body, ctype: str, out=None) -> bytes:
     """POST bytes or a seekable file; retry network
     errors. With out (a file), the response is copied
     there by blocks and b"" is returned."""
-    for attempt in range(1, RETRIES + 1):
+    def send() -> bytes:
         if not isinstance(body, bytes):
             size = body.seek(0, 2)
             body.seek(0)
@@ -960,16 +1048,8 @@ def post(url: str, body, ctype: str, out=None) -> bytes:
         req = make_request(url, data=body, method="POST")
         req.add_header("Content-Type", ctype)
         req.add_header("Content-Length", str(size))
-        try:
-            return http_read(req, 300, out)
-        except Exception as e:
-            if attempt == RETRIES or not _transient(e):
-                raise
-            vcsprog.clear()
-            print(f"Network error ({e}); retry "
-                  f"{attempt}/{RETRIES - 1}...")
-            time.sleep(2 ** attempt)
-    return b""
+        return http_read(req, 300, out)
+    return _with_retries(send)
 
 
 def packs(sizes: dict[str, int]) -> list[list[str]]:
@@ -992,7 +1072,7 @@ def remote_info(remote: str, objects: bool = False) -> dict:
     (only gc needs it; old servers always send it)."""
     q = "" if objects else "?objects=0"
     req = make_request(f"{remote}/info{q}")
-    return json.loads(http_read(req, 60).decode("utf-8"))
+    return json.loads(get(req, 60).decode("utf-8"))
 
 
 ASK_BATCH = 100_000  # names per /missing (~7 MB JSON)

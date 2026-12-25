@@ -675,3 +675,35 @@ Server review fixes (2026-12-25)
   urllib.request, concurrent.futures and difflib are
   imported on use in the client: vcs --version 0.30
   -> ~0.2 s. Left: the interpreter's own start.
+- Tasks 112-113: urllib wraps only connect and send
+  errors in URLError; a socket timeout (socket.
+  timeout on 3.9), a reset or a cut answer is raised
+  raw by getresponse/read. http_read wraps them in
+  URLError, so _transient() is just URLError (no
+  more retry on local OSError) and main() prints
+  'Network error: <reason>'. main() also catches
+  OSError: one line 'Error: <reason>: <file>'.
+- Task 114 (user choice: as git): untracked = not in
+  the HEAD tree. materialize() deletes only files of
+  the old HEAD tree; an untracked file at a target
+  path with other content stops it unless overwrite
+  (reset --hard, checkout -f, undo -f, gc -f, resume,
+  pull --abort). require_clean() checks tracked files
+  only. A damaged HEAD counts all files as tracked.
+  Rebase keeps the merged tree in REBASE 'merged';
+  --continue commits only its paths. tests/wcutil.py:
+  commit_of(), track() for direct materialize tests.
+- Tasks 115-118: push with nothing to send and the
+  same HEAD prints 'Everything up to date.' (no
+  request). vcsrepo._with_retries() serves post()
+  and get() (/info, /repos); an HTTPError is closed
+  before a retry (its socket). A hung server now
+  fails after 3 tries (~3 min). REBASE is checked by
+  _load_rebase(); 'repos' checks the answer shape.
+- Task 119: ignore_matcher() -> ignored(name, rel):
+  patterns with '/' match rel (fnmatch, '*' crosses
+  '/'), others the name. MANUAL lacked dist/build in
+  the built-in list (fixed).
+- Task 120: resolve_commit_prefix() takes a tag name
+  first (no '/', '\', ':', '.', '..'), then a hash
+  prefix of MIN_PREFIX (4)+ chars.

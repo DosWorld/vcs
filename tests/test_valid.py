@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import vcsrepo  # noqa: E402
+from wcutil import commit_of, track  # noqa: E402
 import vcsops  # noqa: E402
 import vcsstore  # noqa: E402
 from vcsvalid import (is_safe_path, is_sha,  # noqa: E402
@@ -86,8 +87,9 @@ class Materialize(unittest.TestCase):
     def test_dir_becomes_file(self):
         Path("a").mkdir()
         Path("a/b").write_text("1")
+        track()
         sha = vcsrepo.hash_and_store(b"file a")
-        vcsrepo.materialize({"a": sha})
+        vcsrepo.materialize({"a": sha}, commit_of({"a": sha}))
         self.assertEqual(Path("a").read_bytes(), b"file a")
         vcsrepo.materialize({"a/b": sha})
         self.assertEqual(Path("a/b").read_bytes(), b"file a")
