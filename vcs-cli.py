@@ -28,7 +28,7 @@ import vcsprog
 import vcssig
 from vcshist import DIFF_MAX_BYTES
 from vcsrebase import rebase_resume, rebase_start
-from vcsrepo import (HEAD_FILE, OBJECTS_DIR, REBASE_FILE,
+from vcsrepo import (check_token, HEAD_FILE, OBJECTS_DIR, REBASE_FILE,
                      TAGS_DIR, TARGET_FILE, VCS_DIR, atomic_write_text,
                      cleanup_empty_dirs, commit_tree,
                      fetch_objects, get, get_head, get_remote,
@@ -37,7 +37,7 @@ from vcsrepo import (HEAD_FILE, OBJECTS_DIR, REBASE_FILE,
                      lock_repo,
                      local_objects, make_request, materialize,
                      check_unsynced, migrate_objects, obj_path,
-                     object_exists, packs, post,
+                     object_exists, file_blocks, packs, post,
                      read_small, iter_object, CorruptObject,
                      repo_problem,
                      remote_info, require_clean,
@@ -78,11 +78,12 @@ COMMANDS = {
 
 
 def parse_args(cmd: str, args: list[str]):
-    """(positional args, flags); exits on an unknown flag
-    or too many arguments: a mistyped flag must not run
-    the command without it (push --dryrun)."""
+    """(positional args, flags, clone token or None);
+    exits on an unknown flag or too many arguments: a
+    mistyped flag must not run the command without it
+    (push --dryrun)."""
     allowed, most = COMMANDS[cmd]
-    pos, flags = [], set()
+    pos, flags, token = [], set(), None
     it = iter(args)
     for a in it:
         if a == "-m" and cmd == "commit":
@@ -90,9 +91,19 @@ def parse_args(cmd: str, args: list[str]):
             if msg is None:
                 fail("Error: -m needs a message.")
             pos.append(msg)
+        elif cmd == "clone" and \
+                a.partition("=")[0] == "--token":
+            token = a.partition("=")[2] if "=" in a \
+                else next(it, None)
+            if not token:
+                fail("Error: --token needs a value.")
         elif a.startswith("-") and len(a) > 1:
             if a not in allowed:
-                fail(f"Error: unknown option '{a}' for "
+                # a mistyped option may hold a token
+                name = "" if cmd == "token" else \
+                    f" '{a.partition('=')[0]}'" \
+                    if cmd == "clone" else f" '{a}'"
+                fail(f"Error: unknown option{name} for "
                      f"'{cmd}'. Run 'vcs help'.")
             flags.add(a)
         else:
@@ -100,7 +111,7 @@ def parse_args(cmd: str, args: list[str]):
     if len(pos) > most:
         fail(f"Error: too many arguments for '{cmd}'. "
              "Run 'vcs help'.")
-    return pos, flags
+    return pos, flags, token
 
 
 HELP_TEXT = """vcs — Lightweight cross-platform version control system
@@ -114,7 +125,10 @@ Setup & Remote:
   token [<secret>|--clear]  Show, set, or clear authentication token
   user [<name>]             Show or set commit author name
   repos <server_url>        List all repositories available on the server
-  clone <url> [dir]         Clone a repository from the server into a new directory
+  clone [--token <t>] <url> [dir]
+                            Clone into a new directory.
+                            A --token stays in the shell
+                            history; VCS_TOKEN avoids it.
 
 Daily Workflow:
   status [-s]               Show new, modified, and deleted files (-s: short)
@@ -208,6 +222,9 @@ def cmd_remote(url: str | None = None):
 
 
 def cmd_token(secret: str | None = None):
+    if secret is not None and secret != "--clear":
+        save_token(secret)
+        return
     cfg = load_config()
     if secret is None:
         if cfg.get("token"):
@@ -217,11 +234,15 @@ def cmd_token(secret: str | None = None):
         else:
             print("No token configured.")
         return
-    if secret == "--clear":
-        cfg.pop("token", None)
-        save_config(cfg)
-        print("Token cleared.")
-        return
+    cfg.pop("token", None)
+    save_config(cfg)
+    print("Token cleared.")
+
+
+def save_token(secret: str) -> None:
+    """Check a token and save it as it is in the config."""
+    check_token(secret)
+    cfg = load_config()
     cfg["token"] = secret
     save_config(cfg)
     print("Authentication token saved to .myvcs/config.json")
@@ -243,7 +264,8 @@ def server_error(e: urllib.error.HTTPError) -> str:
     msg = f"Server error ({e.code}): {body or e.reason}"
     if e.code == 401:
         msg += ("\nHint: set VCS_TOKEN, or 'vcs token <token>' "
-                "in a working copy (it wins).")
+                "in a working copy (it wins); clone: "
+                "--token <token>.")
     return msg
 
 
@@ -278,7 +300,11 @@ def cmd_repos(server_url: str):
         print(f"  - {r['name']} (HEAD: {r['head']})")
 
 
-def cmd_clone(repo_url: str, target_dir: str | None = None):
+def cmd_clone(repo_url: str, target_dir: str | None = None,
+              token: str | None = None):
+    """token: saved in the clone's config, used by it."""
+    if token is not None:
+        check_token(token)  # before anything is created
     parsed = urlparse(repo_url.rstrip("/"))
     repo_name = parsed.path.rstrip("/").split("/")[-1] if parsed.path else repo_url.rstrip("/").split("/")[-1]
     if not repo_name:
@@ -300,6 +326,8 @@ def cmd_clone(repo_url: str, target_dir: str | None = None):
         os.chdir(dest)
         cmd_init()
         cmd_remote(repo_url)
+        if token is not None:
+            save_token(token)
         cmd_pull()
         print(f"Cloned '{repo_name}' into '{dest}'.")
     except BaseException as e:  # also Ctrl+C, sys.exit
@@ -754,28 +782,45 @@ def _upload(remote: str, url: str, groups: list[list[str]],
             sizes: dict[str, int], head: str) -> bytes:
     """Send the packs, the last one with HEAD to url;
     return its answer."""
-    total = sum(sizes.values())
-    with vcsprog.Progress("push", total, "B") as bar:
-        for i, group in enumerate(groups[:-1], 1):
-            _send_pack(f"{remote}/objects", group, sizes, bar)
-            if not bar.enabled:
-                print(f"  pack {i}/{len(groups)} uploaded")
-        return _send_pack(url, groups[-1], sizes, bar, head)
+    count = len(groups)
+    for i, group in enumerate(groups[:-1], 1):
+        _send_pack(f"{remote}/objects", group, sizes,
+                   f" {i}/{count}")
+        if not vcsprog.shown():
+            print(f"  pack {i}/{count} uploaded")
+    part = f" {count}/{count}" if count > 1 else ""
+    return _send_pack(url, groups[-1], sizes, part, head)
 
 
 def _send_pack(url: str, objs: list[str],
-               sizes: dict[str, int], bar: vcsprog.Progress,
+               sizes: dict[str, int], part: str,
                head: str | None = None) -> bytes:
     """POST objects (and HEAD) as a ZIP built in a temp
     file: memory does not grow with the pack size."""
+    size = sum(sizes[o] for o in objs)
     with tempfile.TemporaryFile(dir=VCS_DIR) as tmp:
-        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_STORED) as zf:
+        with vcsprog.Progress("packing" + part, size, "B"), \
+                zipfile.ZipFile(tmp, "w",
+                                zipfile.ZIP_STORED) as zf:
             if head is not None:
                 zf.writestr("HEAD", head.encode("utf-8"))
             for obj in objs:
-                zf.write(obj_path(obj), f"objects/{obj}")
-        body = bar.reader(tmp, sum(sizes[o] for o in objs))
-        return post(url, body, "application/zip")
+                _zip_object(zf, obj)
+        note = "server stores the objects" if head is None \
+            else "server checks the pack and updates HEAD"
+        with vcsprog.Progress("upload" + part, size,
+                              "B") as bar:
+            body = bar.reader(tmp, size, note)
+            return post(url, body, "application/zip")
+
+
+def _zip_object(zf: zipfile.ZipFile, obj: str) -> None:
+    """zf.write() of an object by counted blocks."""
+    path = obj_path(obj)
+    info = zipfile.ZipInfo.from_file(path, f"objects/{obj}")
+    with zf.open(info, "w") as dst:
+        for chunk in vcsprog.counted(file_blocks(path)):
+            dst.write(chunk)
 
 
 def remote_head(remote: str) -> tuple[str, list[str]]:
@@ -875,9 +920,13 @@ def cmd_gc(keep_last: int = 0, dry_run: bool = False,
     payload = json.dumps({"keep": keep_last}).encode("utf-8")
     req = make_request(f"{remote}/gc", data=payload, method="POST")
     req.add_header("Content-Type", "application/json")
-    res = json.loads(http_read(req, 300).decode("utf-8"))
+    with vcsprog.Progress("server removes old objects",
+                          unit=""):
+        res = json.loads(http_read(req, 300).decode("utf-8"))
 
-    info = remote_info(remote, objects=True)
+    with vcsprog.Progress("reading the server object list",
+                          unit=""):
+        info = remote_info(remote, objects=True)
     stale = _gc_sync(remote, info, current, force)
     print(
         f"GC complete: server removed {res.get('removed', 0)} objects (kept {res.get('kept', 0)}), "
@@ -900,7 +949,8 @@ def _gc_sync(remote: str, info: dict, current: dict,
     else:
         atomic_write_text(HEAD_FILE, new_head)
     stale = local_objects() - valid
-    with vcsprog.Progress("gc", len(stale)) as bar:
+    with vcsprog.Progress("removing objects",
+                          len(stale)) as bar:
         for name in stale:
             obj_path(name).unlink(missing_ok=True)
             bar.add()
@@ -1033,7 +1083,7 @@ def main() -> None:
     cmd = "version" if sys.argv[1] == "--version" else sys.argv[1]
     if cmd not in COMMANDS:
         fail(f"Error: unknown command '{cmd}'. Run 'vcs help'.")
-    pos, flags = parse_args(cmd, sys.argv[2:])
+    pos, flags, token = parse_args(cmd, sys.argv[2:])
     arg = pos[0] if pos else None
     force_flag = bool({"-f", "--force"} & flags)
     dry = "--dry-run" in flags
@@ -1074,7 +1124,8 @@ def main() -> None:
         elif cmd == "repos":
             cmd_repos(arg)
         elif cmd == "clone":
-            cmd_clone(arg, pos[1] if len(pos) > 1 else None)
+            cmd_clone(arg, pos[1] if len(pos) > 1 else None,
+                      token)
         elif cmd == "status":
             cmd_status(short=bool({"-s", "--short"} & flags))
         elif cmd == "diff":

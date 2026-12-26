@@ -17,7 +17,7 @@ Process
 - Notify the user: C:\bin\say.cmd "<phrase>" (UTF-8,
   Russian, no encoding).
 - Tests: python -m unittest discover -s tests
-  (262 tests, 3-5 min; test_multi and test_srv
+  (303 tests, 3-5 min; test_multi and test_srv
   start real servers on free ports; Windows-only
   tests are skipped elsewhere). On macOS the notify
   script is /Users/admin/bin/say.cmd.
@@ -196,7 +196,9 @@ Reliability rules (user request 2026-12-19)
   the last with HEAD to /push, so a one-pack push is
   the old protocol. 404 on /objects (old server):
   one pack. post() retries network errors and
-  502/503/504 3 times.
+  502/503/504 3 times. http_read() to a file raises
+  a ConnectionError itself when the body ends short
+  of Content-Length (read1() does not, task 123).
 - Server checks pack objects by blocks
   (vcsvalid.stream_ok) and copies them by blocks
   (vcsstore.put, zip64 when needed); --max-body
@@ -296,23 +298,41 @@ Web UI login (task 84)
   Bearer only: browsers resend cached Basic
   credentials on cross-site POSTs (CSRF: gc, push).
 
-Progress bar (task 85)
-----------------------
-- vcsprog.Progress is opened by the code that owns a
-  loop (push, fetch_objects, StatCache.scan,
-  materialize, fsck, gc, export). Lower layers report
-  to the open one: received()/counted() for bytes,
+Progress bar (tasks 85, 121)
+----------------------------
+- One vcsprog.Progress per phase, opened by the code
+  that owns it; its exit erases the line. Lower
+  layers report to the open one: received()/counted()
+  for bytes, expect() for the byte total (http_read:
+  Content-Length of an answer written to a file),
   clear() before a print. No-ops without a bar, so no
   parameters go through the layers. One bar at a
   time: they are not nested.
+- unit "B": done is bytes; "": label only (a single
+  wait); else a count of items.
 - Call vcsprog.clear() before any print inside a bar.
-- The bar is drawn only from updates (no timer), at
-  most every 0.1 s and not before 0.5 s. After exit,
-  updates of threads still running are ignored.
-- Push: done = bytes of the object files; the read
-  position in the pack ZIP is scaled to them. A retry
-  goes back to the pack start. It counts what was
-  given to the socket, so it can run a bit ahead.
+- Drawn from updates, at most every 0.1 s and not
+  before 0.5 s; one timer per bar draws a phase that
+  has no update by then (waits for the server).
+- After exit, updates of threads still running are
+  ignored. No bar in the atexit flush (no new
+  threads then).
+- Items bar on a narrow line: MB and speed give way
+  to the bar. The bar width comes from the widest
+  possible tail, so it does not jump.
+- Speed/ETA from the first update of a phase (the
+  server spools ~6 s before a /fetch answer), ETA
+  after 2 s; a retry measures anew.
+- clear() re-arms the timer; a generation number makes
+  one already waiting for the lock draw nothing.
+- check_token(): printable ASCII only, also for
+  VCS_TOKEN and config (stripped); no message ever
+  holds a token (unknown options of token/clone too).
+- Upload: the read position in the pack ZIP is scaled
+  to the object bytes; a retry starts over. At its end
+  the bar becomes a note (waiting for the server).
+  It counts what was given to the socket, so it can
+  run a bit ahead.
 - http_read copies with read1(): read() would wait
   for a full 1 MB block (10 s at 100 KB/s).
 - Tests set vcsprog.DELAY = INTERVAL = 0 in the tool
@@ -362,8 +382,9 @@ Working copy check (tasks 82, 83)
 - Damage: objects/ missing, or objects or tags not a
   directory. init repairs only a missing objects/
   with HEAD empty or absent (else history is lost).
-- A clone has no config: its token comes only from
-  VCS_TOKEN and is not saved. HTTP errors are
+- A clone has no config: its token comes from
+  --token (saved before the pull, removed with a
+  failed clone) or VCS_TOKEN (not saved). HTTP errors are
   printed by server_error() (hint on 401).
 
 Stopping (task 78)

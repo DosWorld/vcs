@@ -6,3 +6,4 @@ NOTES.TXT, "Reliability rules").
 
 Decision 2026-12-25: the / dashboard and /manual stay
 public (as documented in MANUAL.md).
+

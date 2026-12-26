@@ -350,16 +350,18 @@ repository on the server.
 2. Add `"name": {"token_sha256": "<hex>", "role":
    "write"}` to the users file.
 3. Give `<token>` to the user over a private
-   channel. To clone, the user sets it in the
-   `VCS_TOKEN` environment variable (Windows:
-   `set VCS_TOKEN=<token>`):
+   channel. The user clones with it; the clone
+   saves it in `.myvcs/config.json`:
    ```
-   VCS_TOKEN=<token> vcs clone <url>
+   vcs clone --token <token> <url>
    ```
-   Then, inside the clone (which does not save the
-   token), the user runs:
+   The command line stays in the shell history. To
+   avoid that, set the `VCS_TOKEN` environment
+   variable (Windows: `set VCS_TOKEN=<token>`), run
+   `vcs clone <url>`, then `vcs token <token>` in
+   the clone (`VCS_TOKEN` itself is not saved).
+   Then, inside the clone:
    ```
-   vcs token <token>
    vcs user name
    ```
 

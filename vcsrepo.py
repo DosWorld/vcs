@@ -124,6 +124,7 @@ def iter_workspace_files():
         return f"{base}/{name}" if base else name
     def unreadable(e: OSError):
         # skipping it would make a commit delete its files
+        vcsprog.clear()
         print(f"Error: cannot read directory "
               f"'{e.filename}': {e.strerror or e}. Fix the "
               "access rights or add it to .myvcsignore.")
@@ -272,14 +273,23 @@ def sync_objects(threads: bool = True) -> None:
 def _flush(paths: list[str], threads: bool) -> None:
     flush_all = getattr(os, "sync", None)
     if not paths:
-        pass
-    elif flush_all:
-        flush_all()
-    elif threads:
-        parallel(_fsync_path, paths)
-    else:
-        for path in paths:
+        return
+    if not threads:  # at exit: no new threads, no bar
+        for path in [] if flush_all else paths:
             _fsync_path(path)
+        if flush_all:
+            flush_all()
+        return
+    with vcsprog.Progress("saving objects to disk",
+                          0 if flush_all else len(paths),
+                          "" if flush_all else "obj") as bar:
+        def one(path):
+            _fsync_path(path)
+            bar.add()
+        if flush_all:
+            flush_all()
+        else:
+            parallel(one, paths)
 
 
 def check_unsynced() -> int:
@@ -518,9 +528,21 @@ def get_remote() -> str:
     return cfg["remote"]
 
 
+def check_token(secret: str) -> None:
+    """Exit unless secret is printable ASCII without
+    spaces: anything else fails later in a header, with
+    the value in the error. It is never printed."""
+    if not secret or any(not "!" <= c <= "~" for c in secret):
+        print("Error: invalid token.")
+        sys.exit(1)
+
+
 def _token() -> str:
-    return load_config().get("token") or \
-        os.environ.get("VCS_TOKEN", "")
+    token = str(load_config().get("token") or
+                os.environ.get("VCS_TOKEN", "")).strip()
+    if token:
+        check_token(token)
+    return token
 
 
 def make_request(url: str, data: bytes | None = None,
@@ -591,13 +613,17 @@ class StatCache:
         """Path -> sha of the working copy; files missing
         from INDEX are read in WORKERS threads."""
         out, todo = {}, []
-        for rel, path in iter_workspace_files():
-            st = os.stat(path)
-            out[rel] = self.cached(rel, st, store)
-            if not out[rel]:
-                todo.append((rel, path, store, st))
+        with vcsprog.Progress("listing files",
+                              unit="files") as bar:
+            for rel, path in iter_workspace_files():
+                st = os.stat(path)
+                out[rel] = self.cached(rel, st, store)
+                if not out[rel]:
+                    todo.append((rel, path, store, st))
+                bar.add()
         if todo:
-            label = "commit" if store else "scan"
+            label = "scanning files" if store \
+                else "scanning working copy"
             with vcsprog.Progress(label, len(todo),
                                   "files") as bar:
                 def one(t):
@@ -653,21 +679,21 @@ def snapshot_tree() -> dict[str, str]:
     return scan_workspace(store=True)
 
 
-def _blocked_dir(tree: dict, current: dict) -> str:
-    """A tree file whose path is a directory that keeps
-    files after the files missing from tree are
-    deleted (ignored or untracked files); '' if none.
-    Only paths that are not files now can be dirs."""
-    for rel in tree.keys() - current.keys():
-        top = Path(PurePosixPath(rel))
-        if not top.is_dir():
-            continue
-        for root, _, names in os.walk(top):
-            for name in names:
-                sub = (Path(root) / name).as_posix()
-                if sub in tree or sub not in current:
-                    return rel
-    return ""
+def _blocked_dir(tree: dict, current: dict,
+                 rel: str) -> bool:
+    """Whether rel, a tree file that is not a file now,
+    is a directory that keeps files after the files
+    missing from tree are deleted (ignored or untracked
+    files)."""
+    top = Path(PurePosixPath(rel))
+    if not top.is_dir():
+        return False
+    for root, _, names in os.walk(top):
+        for name in names:
+            sub = (Path(root) / name).as_posix()
+            if sub in tree or sub not in current:
+                return True
+    return False
 
 
 def _head_tree(current: dict) -> dict:
@@ -723,15 +749,22 @@ def materialize(tree: dict, head: str | None = None,
         print("Move or commit them; or pass -f (pull: "
               "commit them first). Working copy not changed.")
         sys.exit(1)
-    lost = sorted(rel for rel, _, v in todo
-                  if not object_exists(v))
+    lost, blocked = [], []
+    with vcsprog.Progress("checking working copy",
+                          len(todo), "files") as bar:
+        for rel, _, val in todo:
+            if not object_exists(val):
+                lost.append(rel)
+            elif rel not in current and \
+                    _blocked_dir(tree, current, rel):
+                blocked.append(rel)
+            bar.add()
     if lost:
-        print(f"Error: object of '{lost[0]}' is missing "
+        print(f"Error: object of '{min(lost)}' is missing "
               "(run 'vcs fsck'). Working copy not changed.")
         sys.exit(1)
-    blocked = _blocked_dir(tree, current)
     if blocked:
-        print(f"Error: '{blocked}' is a directory with "
+        print(f"Error: '{min(blocked)}' is a directory with "
               "untracked or ignored files; cannot replace "
               "it with a file. Working copy not changed.")
         sys.exit(1)
@@ -747,14 +780,17 @@ def materialize(tree: dict, head: str | None = None,
             raise _Busy(t[0], e) from None
         bar.add()
     try:
-        for rel in gone:
-            try:
-                vcsfile.remove(Path(PurePosixPath(rel)))
-            except OSError as e:
-                raise _Busy(rel, e) from None
-            cache.new.pop(rel, None)
-        cleanup_empty_dirs(keep_paths=tree, only=gone)
-        with vcsprog.Progress("checkout", len(todo),
+        with vcsprog.Progress("removing files", len(gone),
+                              "files") as bar:
+            for rel in gone:
+                try:
+                    vcsfile.remove(Path(PurePosixPath(rel)))
+                except OSError as e:
+                    raise _Busy(rel, e) from None
+                cache.new.pop(rel, None)
+                bar.add()
+            cleanup_empty_dirs(keep_paths=tree, only=gone)
+        with vcsprog.Progress("copying files", len(todo),
                               "files") as bar:
             parallel(write, todo)
     except _Busy as e:
@@ -980,7 +1016,8 @@ def _transient(e: Exception) -> bool:
 def http_read(req, timeout: float, out=None) -> bytes:
     """Send req and return the answer; with out (a
     file) copy it there by blocks, counted in the
-    progress bar, and return b"". Runs
+    progress bar (its total: Content-Length), and
+    return b"". Runs
     vcssig.interruptible: Ctrl+C acts at once."""
     def run() -> bytes:
         import urllib.request
@@ -989,6 +1026,7 @@ def http_read(req, timeout: float, out=None) -> bytes:
                 return resp.read()
             out.seek(0)
             out.truncate()
+            vcsprog.expect(resp.length or 0)
             # read1: what has arrived, not a full block
             got = 0
             try:
@@ -996,6 +1034,10 @@ def http_read(req, timeout: float, out=None) -> bytes:
                     out.write(chunk)
                     vcsprog.received(len(chunk))
                     got += len(chunk)
+                if resp.length:  # cut: read1 ends silently
+                    raise ConnectionError(
+                        f"answer cut short after {got} bytes, "
+                        f"{resp.length} more expected")
             except BaseException:
                 vcsprog.received(-got)  # a retry counts anew
                 raise
@@ -1101,31 +1143,44 @@ def to_push(remote: str, head: str, remote_head: str
     which of their objects it lacks."""
     have = {remote_head} if object_exists(remote_head) \
         else set()
-    objs, _ = objects_since(load_commit, load_tree, head, have)
-    if not all(map(object_exists, objs)):
-        return None
+    with vcsprog.Progress("collecting commits",
+                          unit="commits") as bar:
+        def load(sha):
+            bar.add()
+            return load_commit(sha)
+        objs, _ = objects_since(load, load_tree, head, have)
+    with vcsprog.Progress("checking objects",
+                          len(objs)) as bar:
+        for name in objs:
+            if not object_exists(name):
+                return None
+            bar.add()
     names = sorted(objs)
     missing = []
-    for i in range(0, len(names), ASK_BATCH):
-        part = _ask(remote, "missing",
-                    {"objects": names[i:i + ASK_BATCH]}, "missing")
-        if part is None:  # old server: one full list
-            missing = objs - set(remote_info(remote, True)["objects"])
-            break
-        missing += part
+    with vcsprog.Progress("asking the server", unit=""):
+        for i in range(0, len(names), ASK_BATCH):
+            part = _ask(remote, "missing",
+                        {"objects": names[i:i + ASK_BATCH]},
+                        "missing")
+            if part is None:  # old server: one full list
+                missing = objs - set(
+                    remote_info(remote, True)["objects"])
+                break
+            missing += part
     return sorted(set(missing) & objs)
 
 
 def to_pull(remote: str, head: str) -> list[str]:
     """Objects of remote commits up to head that are not
     stored locally."""
-    wanted = _ask(remote, "since",
-                  {"head": head, "have": chain(get_head())},
-                  "objects")
-    if wanted is None:
-        wanted = remote_info(remote, True)["objects"]
-    return sorted(w for w in set(wanted)
-                  if not object_exists(w))
+    with vcsprog.Progress("asking the server", unit=""):
+        wanted = _ask(remote, "since",
+                      {"head": head,
+                       "have": chain(get_head())}, "objects")
+        if wanted is None:
+            wanted = remote_info(remote, True)["objects"]
+        return sorted(w for w in set(wanted)
+                      if not object_exists(w))
 
 
 FETCH_BATCH = 1000  # objects per /fetch request
@@ -1140,6 +1195,7 @@ def store_packed(sha: str, f) -> None:
     def tee(out):
         while chunk := f.read(BLOCK):
             out.write(chunk)
+            vcsprog.received(len(chunk))
             yield chunk
     try:
         with open(tmp, "wb") as out:
@@ -1154,14 +1210,16 @@ def store_packed(sha: str, f) -> None:
 
 
 def _fetch_batch(remote: str, batch: list[str],
-                 bar: vcsprog.Progress) -> set[str]:
-    """Download and store one batch; return the stored
-    hashes. The response goes to a temp file."""
+                 part: str) -> set[str]:
+    """Download, then check and store one batch; return
+    the stored hashes. The response goes to a temp
+    file. part: " i/n" of several batches."""
     body = json.dumps({"objects": batch}).encode("utf-8")
     want = set(batch)
     with tempfile.TemporaryFile(dir=VCS_DIR) as tmp:
-        post(f"{remote}/fetch", body, "application/json",
-             out=tmp)
+        with vcsprog.Progress("download" + part, unit="B"):
+            post(f"{remote}/fetch", body, "application/json",
+                 out=tmp)
         if not zipfile.is_zipfile(tmp):
             vcsprog.clear()
             print("Error: server returned invalid archive. "
@@ -1178,13 +1236,16 @@ def _fetch_batch(remote: str, batch: list[str],
                 except (zipfile.BadZipFile, EOFError) as e:
                     raise CorruptObject(sha) from e
                 bar.add()
-            try:
-                parallel(store, got)
-            except CorruptObject as e:
-                vcsprog.clear()
-                print(f"Error: object {e.args[0][:12]} from the "
-                      "server is damaged. HEAD not updated.")
-                sys.exit(1)
+            with vcsprog.Progress("checking objects" + part,
+                                  len(got)) as bar:
+                try:
+                    parallel(store, got)
+                except CorruptObject as e:
+                    vcsprog.clear()
+                    print(f"Error: object {e.args[0][:12]} "
+                          "from the server is damaged. HEAD "
+                          "not updated.")
+                    sys.exit(1)
     return got
 
 
@@ -1197,12 +1258,12 @@ def fetch_objects(remote: str, wanted: list[str]) -> None:
     batches = [wanted[i:i + FETCH_BATCH]
                for i in range(0, len(wanted), FETCH_BATCH)]
     lost = 0
-    with vcsprog.Progress("pull", len(wanted)) as bar:
-        for i, batch in enumerate(batches, 1):
-            got = _fetch_batch(remote, batch, bar)
-            lost += len(set(batch) - got)
-            if len(batches) > 1 and not bar.enabled:
-                print(f"  batch {i}/{len(batches)} fetched")
+    for i, batch in enumerate(batches, 1):
+        of = f"{i}/{len(batches)}" if len(batches) > 1 else ""
+        got = _fetch_batch(remote, batch, of and " " + of)
+        lost += len(set(batch) - got)
+        if of and not vcsprog.shown():
+            print(f"  batch {of} fetched")
     if lost:
         print(f"Error: {lost} objects missing after "
               "fetch. HEAD not updated.")

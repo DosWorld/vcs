@@ -299,11 +299,14 @@ users can be added without a restart.
   file.
 * `vcs repos <server_url>`: Lists all `.zip` repositories
   available on the server.
-* `vcs clone <url> [dir]`: Clones a repository from the server
-  into a new folder and checks out `HEAD`. Rolls back `.myvcs/`
-  and the empty directory if the clone fails. On a server with
-  tokens, set `VCS_TOKEN` first: the token is not saved by
-  `clone` (see *Team Workflow*).
+* `vcs clone [--token <t>] <url> [dir]`: Clones a repository
+  from the server into a new folder and checks out `HEAD`. Rolls
+  back `.myvcs/` and the empty directory if the clone fails. On a
+  server with tokens pass `--token <t>` (or `--token=<t>`): it is
+  saved in the clone's `.myvcs/config.json`. A token on the
+  command line stays in the shell history; the `VCS_TOKEN`
+  environment variable avoids that, but is not saved (see *Team
+  Workflow*).
 
 ### Daily Workflow
 
@@ -419,17 +422,43 @@ Long operations show one line on stderr, redrawn in
 place, for example:
 
 ```
-push  [##########------]  58%  37.9/65.6 MB  1.2 MB/s
-checkout  [######------]  66%  2650/3980 files  ETA 0:04
+download  [########------]  58%  37.9/65.6 MB  1.2 MB/s  ETA 0:23
+copying files  [#########---]  66%  2650/3980 files  ETA 0:04
 ```
 
-It appears for `push` (bytes sent), `pull` and `clone`
-(objects stored, bytes received), for writing and
-hashing working files (`checkout`, `commit`, `status`,
-`diff`),
-for `fsck`, `gc` and `vcs_export.py`. Nothing is drawn
-for work shorter than 0.5 s, and the line is erased
-when the work ends, fails or is cancelled.
+The work runs in phases. Each phase has a label saying what is
+done and its own bar, which is erased when the phase ends.
+Network transfer is counted in bytes, local work in files or
+objects; a step without a count shows the label only.
+
+* `commit`: listing files, scanning files.
+* `push`: asking the server, collecting commits, checking
+  objects, asking the server again; then per pack: packing and
+  upload (both count bytes; after the upload a note says what
+  the server does).
+* `pull`, `clone`: asking the server; per batch of 1000
+  objects: download (bytes), checking objects; then the
+  checkout.
+* `gc`: server removes old objects, reading the server object
+  list, download, checking objects, the checkout, removing
+  objects.
+* The checkout (`pull`, `clone`, `checkout`, `reset`, `gc`):
+  checking working copy, removing files, copying files.
+
+Reading the working copy (also `status`, `diff`, and before
+`pull` or `checkout`) shows `listing files`, then `scanning
+working copy` for files that have to be read. `saving objects
+to disk` appears while new objects are flushed. `fsck` and
+`vcs_export.py` have a bar of their own.
+
+Scanning, checking objects and copying files also show the MB
+processed and the speed if the line is wide enough for them
+besides the bar. Speed and ETA are measured from the first
+data of a phase; ETA appears after 2 s. The bar keeps its
+width during a phase. Several packs or batches are numbered
+(`upload 2/3`). Nothing is drawn for a phase shorter than
+0.5 s, and the line is also erased when a command fails or is
+cancelled.
 
 It is shown only when stderr is a terminal. The
 `VCS_PROGRESS` environment variable overrides this:
@@ -575,25 +604,18 @@ vcs-server -u users.json --cert cert.pem --key key.pem
 # each user (Linux/macOS)
 VCS_TOKEN=<my-token> vcs clone https://server:42000/my-app
 cd my-app
-vcs token <my-token>            # clone does not save it
+vcs token <my-token>            # not saved by the clone above
 vcs user alice
 # ... edit ...
 vcs commit -m "Fix parser"
 vcs pull                        # rebase onto teammates' work
 vcs push
 ```
-A new clone has no config, so `vcs clone` takes the token only
-from the `VCS_TOKEN` environment variable. On Windows run
+A new clone has no config: `vcs clone` takes the token from
+`--token <my-token>`, which saves it, or from the `VCS_TOKEN`
+environment variable. On Windows run
 `set VCS_TOKEN=<my-token>` (PowerShell:
-`$env:VCS_TOKEN="<my-token>"`), then `vcs clone <url>`. Without
-the variable, use an empty folder instead of `clone`:
-```bash
-vcs init
-vcs token <my-token>
-vcs user alice
-vcs remote https://server:42000/my-app
-vcs pull
-```
+`$env:VCS_TOKEN="<my-token>"`), then `vcs clone <url>`.
 If `vcs push` reports that remote `HEAD` has new commits, run
 `vcs pull` and push again. When the same lines were changed by
 both sides, `vcs pull` stops and marks the conflicting regions in
@@ -657,6 +679,6 @@ The dashboard, `/manual`, `/repo/<name>`, `/blob/...`, and
 * **`gc --dry-run` is a no-op notice.** Server-side garbage
   collection is not simulated in dry-run mode.
 * **Large repositories.** Push sends packs of about 64 MB, pull
-  fetches batches of 1000 objects, both show a progress bar
+  fetches batches of 1000 objects, both show progress bars
   or print a line per pack/batch; a single file must fit in
   the server `--max-body` limit (4 GB by default).

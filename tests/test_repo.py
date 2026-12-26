@@ -120,7 +120,9 @@ class CloneToken(unittest.TestCase):
         cls.addClassCleanup(tmp.cleanup)
         cls.dir = Path(tmp.name)
         users = {"alice": {"token_sha256": token_hash(TOKEN),
-                           "role": "write"}}
+                           "role": "write"},
+                 "bob": {"token_sha256": token_hash("--clear"),
+                         "role": "read"}}
         (cls.dir / "users.json").write_text(json.dumps(users))
         server, port = start_server(
             cls.dir / "store", "-u", str(cls.dir / "users.json"))
@@ -143,6 +145,76 @@ class CloneToken(unittest.TestCase):
             self.assertIn("401", out)
             self.assertIn("Hint: set VCS_TOKEN", out)
         self.assertFalse((self.dir / "no").exists())
+
+    def test_token_option(self):
+        """Saved in the clone and used by its pull (the
+        server refuses requests without it)."""
+        for name, args in (
+                ("t1", ("--token", TOKEN, self.url, "t1")),
+                ("t2", (self.url, f"--token={TOKEN}", "t2"))):
+            code, out = vcs(self.dir, "clone", *args)
+            self.assertEqual(code, 0, out)
+            dest = self.dir / name
+            self.assertEqual((dest / "a.txt").read_text(), "a")
+            cfg = json.loads(
+                (dest / ".myvcs" / "config.json").read_text())
+            self.assertEqual(cfg["token"], TOKEN)
+            code, out = vcs(dest, "pull")
+            self.assertEqual(code, 0, out)
+
+    def test_token_missing_value(self):
+        for args in ((self.url, "--token"),
+                     (self.url, "--token=")):
+            code, out = vcs(self.dir, "clone", *args)
+            self.assertEqual(
+                (code, out),
+                (1, "Error: --token needs a value.\n"))
+        code, out = vcs(self.dir, "pull", "--token", "x")
+        self.assertIn("unknown option '--token'", out)
+
+    def test_bad_token_leaves_nothing(self):
+        empty = self.dir / "empty"
+        empty.mkdir()
+        for name in ("gone", "empty"):
+            code, out = vcs(self.dir, "clone", "--token", "bad",
+                            self.url, name)
+            self.assertEqual(code, 1, out)
+            self.assertIn("401", out)
+        self.assertFalse((self.dir / "gone").exists())
+        self.assertEqual(os.listdir(empty), [])
+
+    def test_token_named_like_a_flag(self):
+        code, out = vcs(self.dir, "clone", "--token",
+                        "--clear", self.url, "flag")
+        self.assertEqual(code, 0, out)
+        cfg = self.dir / "flag" / ".myvcs" / "config.json"
+        self.assertEqual(
+            json.loads(cfg.read_text())["token"], "--clear")
+
+    def test_invalid_token_not_printed(self):
+        bad = ("Sec ret", "Sec\r\nret", "Sec\u00e9ret")
+        for value in bad:
+            for args in (("clone", "--token", value,
+                          self.url, "inv"),
+                         ("token", value)):
+                code, out = vcs(self.dir / "src", *args)
+                self.assertEqual(
+                    (code, out), (1, "Error: invalid token.\n"))
+            code, out = vcs(self.dir, "clone", self.url,
+                            "inv", token=value)
+            self.assertEqual(code, 1, out)
+            self.assertIn("Error: invalid token.", out)
+            self.assertNotIn("Sec", out)
+            self.assertNotIn("Traceback", out)
+        self.assertFalse((self.dir / "inv").exists())
+
+    def test_mistyped_option_not_printed(self):
+        for args in (("token", "-Secret"),
+                     ("clone", "--tokn=Secret", self.url)):
+            code, out = vcs(self.dir / "src", *args)
+            self.assertEqual(code, 1, out)
+            self.assertIn("unknown option", out)
+            self.assertNotIn("Secret", out)
 
     def test_with_env_token(self):
         code, out = vcs(self.dir, "clone", self.url, "yes",

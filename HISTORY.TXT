@@ -1,3 +1,6 @@
+2026-12-26 [123] A cut /fetch answer is retried as a network error.
+2026-12-25 [122] clone --token: token saved to the new clone.
+2026-12-25 [121] Progress by phases: download, check, copy.
 2026-12-25 [docs] README and MANUAL updated to tasks 112-120.
 2026-12-25 [120] Commits named by tag or 4+ hash chars.
 2026-12-25 [119] .myvcsignore: patterns with '/' match paths.
