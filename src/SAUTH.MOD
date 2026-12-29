@@ -6,7 +6,7 @@ MODULE Sauth;
    Roles: read < write < admin. Only SHA-256 hashes of the
    tokens are stored; a legacy single token means "admin". *)
 
-IMPORT Files, GO, Hash, Json, Os, Strings, Utf8, Vcol, Vvalid;
+IMPORT Files, GO, Hash, Json, Strings, Utf8, Vcol, Vvalid;
 
 CONST
   TokenBytes = 24;
@@ -20,7 +20,7 @@ TYPE
     table: Vcol.Map
   END;
 
-PROCEDURE TokenHash*(token: STRING): STRING;
+PROCEDURE TokenHash(token: STRING): STRING;
   RETURN Hash.Sha256Hex(token)
 END TokenHash;
 
@@ -81,16 +81,6 @@ PROCEDURE RoleOk*(role, need: STRING): BOOLEAN;
   RETURN (Rank(need) > 0) & (Rank(role) >= Rank(need))
 END RoleOk;
 
-PROCEDURE PrintLn(s: STRING);
-
-  VAR
-    line: STRING;
-
-BEGIN
-  line := s + 0AX;
-  Os.WriteStdout(line)
-END PrintLn;
-
 PROCEDURE AddRecord(table: Vcol.Map; name: STRING; rec: Json.Node
   );
 
@@ -107,7 +97,7 @@ BEGIN
     Vcol.PutValInt(table, Strings.Lower(digest), name, Rank(role)
       )
   ELSE
-    PrintLn("users file: bad record '" + name +
+    Vcol.PrintLn("users file: bad record '" + name +
       "' skipped (needs role, token_sha256)")
   END
 END AddRecord;
@@ -220,7 +210,7 @@ END OpenMode;
 PROCEDURE Report(u: Users; msg: STRING);
 BEGIN
   IF msg # u.error THEN
-    PrintLn(msg);
+    Vcol.PrintLn(msg);
     u.error := msg
   END
 END Report;

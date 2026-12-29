@@ -41,7 +41,7 @@ BEGIN
   RETURN k
 END NameKey;
 
-PROCEDURE IdxPath*(zpath: STRING): STRING;
+PROCEDURE IdxPath(zpath: STRING): STRING;
   RETURN zpath + IdxSuffix
 END IdxPath;
 
@@ -79,8 +79,8 @@ BEGIN
   RETURN ok1
 END IsJsonInt;
 
-PROCEDURE Encode*(head: STRING; index: Json.Node; count: INTEGER
-  ; VAR out: STRING): BOOLEAN;
+PROCEDURE Encode(head: STRING; index: Json.Node; count: INTEGER;
+  VAR out: STRING): BOOLEAN;
 
   VAR
     numbers: Vcol.Map;
@@ -171,8 +171,8 @@ BEGIN
   RETURN ok
 END Encode;
 
-PROCEDURE ParseHeader*(line: STRING; VAR head: STRING; VAR count
-  : INTEGER): BOOLEAN;
+PROCEDURE ParseHeader(line: STRING; VAR head: STRING; VAR count:
+  INTEGER): BOOLEAN;
 
   VAR
     rest: STRING;
@@ -250,8 +250,8 @@ BEGIN
   RETURN ok
 END DecodeCommits;
 
-PROCEDURE Decode*(data: STRING; VAR head: STRING; VAR index: Json
-  .Node; VAR count: INTEGER): BOOLEAN;
+PROCEDURE Decode(data: STRING; VAR head: STRING; VAR index: Json.
+  Node; VAR count: INTEGER): BOOLEAN;
 
   VAR
     nl, line, body, raw, p: STRING;

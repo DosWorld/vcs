@@ -7,7 +7,6 @@ IMPORT Files, Flate, GO, Hash, Os, Regexp, Strings, Utf8, Vcol;
 
 CONST
   MetaDir* = ".myvcs";
-  BlockSize* = 65536;
   MetaMax* = 268435456;
 
 TYPE
@@ -230,7 +229,7 @@ BEGIN
   b.left := limit
 END BudgetInit;
 
-PROCEDURE Spend*(VAR b: Budget; n: INTEGER): BOOLEAN;
+PROCEDURE Spend(VAR b: Budget; n: INTEGER): BOOLEAN;
 BEGIN
   b.left := b.left - n;
   RETURN b.left >= 0

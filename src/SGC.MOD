@@ -4,8 +4,7 @@ MODULE Sgc;
    reaches is written to a new one, every object checked. The
    caller holds the repository write lock. *)
 
-IMPORT Files, GO, Hash, Flate, Json, Shist, Sidx, Sstore, Strings
-  , Vcol;
+IMPORT GO, Hash, Flate, Json, Shist, Sidx, Sstore, Strings, Vcol;
 
 CONST
   PrefixLen = 8;

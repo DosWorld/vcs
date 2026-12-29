@@ -972,7 +972,7 @@ BEGIN
     (Vcol.ListGet(lst, 1) = "a/b") &
     (Vcol.ListGet(lst, 2) = "b/c") &
     (Vcol.ListGet(lst, 3) = "a"), "SortDepthDesc");
-  Vstore.PrintLn("VCOL OK")
+  Vcol.PrintLn("VCOL OK")
 END TestVcol;
 
 PROCEDURE TestVvalid(dir: STRING);
@@ -1090,7 +1090,7 @@ BEGIN
   Must(n = 11, "UnpackedSize 11");
   CheckErr(Files.Close(f), "close size");
 
-  Vstore.PrintLn("VVALID OK")
+  Vcol.PrintLn("VVALID OK")
 END TestVvalid;
 
 PROCEDURE PackLoadCommit(ctx: Vpack.Ctx; sha: STRING;
@@ -1123,10 +1123,10 @@ BEGIN
   END;
   Vpack.ObjectsSince(NIL, PackLoadCommit, PackLoadTree,
     head, have, objs, base);
-  Vstore.PrintLn("BASE=" + base);
+  Vcol.PrintLn("BASE=" + base);
   sl := Vcol.SortedKeys(objs);
   FOR i := 0 TO Vcol.ListLen(sl) - 1 DO
-    Vstore.PrintLn(Vcol.ListGet(sl, i))
+    Vcol.PrintLn(Vcol.ListGet(sl, i))
   END
 END TestVpack;
 
@@ -1179,9 +1179,9 @@ BEGIN
   CheckErr(Vstore.AtomicWriteText(Vstore.HeadFile, csha),
     "write HEAD");
   Vstore.SyncObjects(TRUE);
-  Vstore.PrintLn(csha);
-  Vstore.PrintLn(tsha);
-  Vstore.PrintLn(bsha)
+  Vcol.PrintLn(csha);
+  Vcol.PrintLn(tsha);
+  Vcol.PrintLn(bsha)
 END TestVstoreWrite;
 
 PROCEDURE TestVstoreRead(dir, csha, outFile: STRING);
@@ -1200,30 +1200,30 @@ BEGIN
   Vstore.CheckoutObject(sha, outFile, corrupt, err);
   CheckErr(err, "CheckoutObject");
   Must(~corrupt, "CheckoutObject not corrupt");
-  Vstore.PrintLn(c.tree);
-  Vstore.PrintLn(c.parent);
-  Vstore.PrintLn(c.author);
-  Vstore.PrintLn(c.timestamp);
-  Vstore.PrintLn(c.message);
-  Vstore.PrintLn(Strings.IntToStr(Vcol.MapLen(tree)))
+  Vcol.PrintLn(c.tree);
+  Vcol.PrintLn(c.parent);
+  Vcol.PrintLn(c.author);
+  Vcol.PrintLn(c.timestamp);
+  Vcol.PrintLn(c.message);
+  Vcol.PrintLn(Strings.IntToStr(Vcol.MapLen(tree)))
 END TestVstoreRead;
 
 PROCEDURE TestVstorePrefix(dir, prefix: STRING);
 BEGIN
   Chdir(dir);
-  Vstore.PrintLn(Vstore.ResolveCommitPrefix(prefix))
+  Vcol.PrintLn(Vstore.ResolveCommitPrefix(prefix))
 END TestVstorePrefix;
 
 PROCEDURE TestVstoreMigrate(dir: STRING);
 BEGIN
   Chdir(dir);
-  Vstore.PrintLn(Strings.IntToStr(Vstore.MigrateObjects()))
+  Vcol.PrintLn(Strings.IntToStr(Vstore.MigrateObjects()))
 END TestVstoreMigrate;
 
 PROCEDURE TestVstoreUnsynced(dir: STRING);
 BEGIN
   Chdir(dir);
-  Vstore.PrintLn(Strings.IntToStr(Vstore.CheckUnsynced()))
+  Vcol.PrintLn(Strings.IntToStr(Vstore.CheckUnsynced()))
 END TestVstoreUnsynced;
 
 PROCEDURE TestVstoreLock(dir, readyFile: STRING);
@@ -1231,13 +1231,13 @@ VAR line: STRING; ok: BOOLEAN;
 BEGIN
   Chdir(dir);
   IF Vstore.LockRepo() THEN
-    Vstore.PrintLn("LOCKED");
+    Vcol.PrintLn("LOCKED");
     IF readyFile # "" THEN
       CheckErr(Files.WriteText(readyFile, "ok"), "ready");
       ok := Os.ReadLine(line)
     END
   ELSE
-    Vstore.PrintLn("BUSY")
+    Vcol.PrintLn("BUSY")
   END
 END TestVstoreLock;
 
@@ -1251,15 +1251,15 @@ BEGIN
   Json.Set(cfg, "user", Json.NewStr("ob_user"));
   Vcfg.SaveConfig(cfg);
   Vstore.SyncObjects(FALSE);
-  Vstore.PrintLn("VCFG WRITE OK")
+  Vcol.PrintLn("VCFG WRITE OK")
 END TestVcfgWrite;
 
 PROCEDURE TestVcfgRead(dir: STRING);
 BEGIN
   Chdir(dir);
-  Vstore.PrintLn(Vcfg.GetRemote());
-  Vstore.PrintLn(Vcfg.Token(Vcfg.GetRemote()));
-  Vstore.PrintLn(Vcfg.GetUser())
+  Vcol.PrintLn(Vcfg.GetRemote());
+  Vcol.PrintLn(Vcfg.Token(Vcfg.GetRemote()));
+  Vcol.PrintLn(Vcfg.GetUser())
 END TestVcfgRead;
 
 PROCEDURE TestVscan(dir, storeFlag: STRING);
@@ -1274,7 +1274,7 @@ BEGIN
   FOR i := 0 TO Vcol.ListLen(keys) - 1 DO
     k := Vcol.ListGet(keys, i);
     ok := Vcol.Get(res, k, v);
-    Vstore.PrintLn(k + "=" + v)
+    Vcol.PrintLn(k + "=" + v)
   END
 END TestVscan;
 
@@ -1286,7 +1286,7 @@ BEGIN
   Must(tree # NIL, "LoadTree mat");
   Vwork.Materialize(tree, head, hasH = "1", NIL, ow = "1");
   Vstore.SyncObjects(FALSE);
-  Vstore.PrintLn("MAT OK")
+  Vcol.PrintLn("MAT OK")
 END TestVworkMat;
 
 PROCEDURE TestVworkResume(dir: STRING);
@@ -1294,7 +1294,7 @@ BEGIN
   Chdir(dir);
   Vwork.ResumeMaterialize();
   Vstore.SyncObjects(FALSE);
-  Vstore.PrintLn("RESUME OK")
+  Vcol.PrintLn("RESUME OK")
 END TestVworkResume;
 
 PROCEDURE TestVnetPull(dir, remote: STRING);
@@ -1316,7 +1316,7 @@ BEGIN
   Must(ok, "CommitTree pulled");
   Vwork.Materialize(tree, rhead, TRUE, NIL, TRUE);
   Vstore.SyncObjects(TRUE);
-  Vstore.PrintLn("PULLED " + rhead + " " +
+  Vcol.PrintLn("PULLED " + rhead + " " +
     Strings.IntToStr(Vcol.ListLen(wanted)))
 END TestVnetPull;
 
@@ -1330,7 +1330,7 @@ BEGIN
   CheckErr(err, "ToPush");
   Must(ok & (status = 200), "ToPush ok");
   FOR i := 0 TO Vcol.ListLen(missing) - 1 DO
-    Vstore.PrintLn(Vcol.ListGet(missing, i))
+    Vcol.PrintLn(Vcol.ListGet(missing, i))
   END
 END TestVnetToPush;
 
@@ -1340,7 +1340,7 @@ BEGIN
   Chdir(dir);
   Vstore.CheckoutObject(sha, target, corrupt, err);
   Must(corrupt & (err = NIL), "expected corrupt=TRUE err=NIL");
-  Vstore.PrintLn("CORRUPT OK")
+  Vcol.PrintLn("CORRUPT OK")
 END TestVstoreCheckoutCorrupt;
 
 PROCEDURE TestVscanFnmatch;
@@ -1354,7 +1354,7 @@ BEGIN
   Must(Regexp.Match("docs/*/out", "docs/a/b/out"), "fnmatch /");
   Must(Regexp.Match("[]a]", "]"), "fnmatch []a] ]");
   Must(Regexp.Match("[abc", "[abc"), "fnmatch [abc");
-  Vstore.PrintLn("FNMATCH OK")
+  Vcol.PrintLn("FNMATCH OK")
 END TestVscanFnmatch;
 
 PROCEDURE TestVnetFetchDup(dir, remote, sha1, sha2: STRING);
@@ -1370,7 +1370,7 @@ BEGIN
   CheckErr(err, "FetchObjects dup");
   Must(status = 200, "FetchObjects dup status");
   Vstore.SyncObjects(FALSE);
-  Vstore.PrintLn("FETCHDUP OK")
+  Vcol.PrintLn("FETCHDUP OK")
 END TestVnetFetchDup;
 
 PROCEDURE TestVmergeLines;
@@ -1442,7 +1442,7 @@ BEGIN
   Must((conf = 0) & (Vcol.ListGet(out, 0) = "A" + crlf) &
     (Vcol.ListGet(out, 2) = "C" + crlf), "crlf kept");
 
-  Vstore.PrintLn("VMERGE LINES OK")
+  Vcol.PrintLn("VMERGE LINES OK")
 END TestVmergeLines;
 
 PROCEDURE TestVmergeTrees(dir: STRING);
@@ -1520,7 +1520,7 @@ BEGIN
     ~Vcol.Has(res, "a"), "~conflict~ chain");
 
   Vstore.SyncObjects(FALSE);
-  Vstore.PrintLn("VMERGE TREES OK")
+  Vcol.PrintLn("VMERGE TREES OK")
 END TestVmergeTrees;
 
 PROCEDURE TestVmergeLarge(dir: STRING);
@@ -1539,7 +1539,7 @@ BEGIN
   Must((Vcol.ListLen(conf) = 1) & (Vcol.ListGet(conf, 0) = "big")
     & (Vcol.GetOr(res, "big", "") = sb), "large keeps local");
   Vstore.SyncObjects(FALSE);
-  Vstore.PrintLn("VMERGE LARGE OK")
+  Vcol.PrintLn("VMERGE LARGE OK")
 END TestVmergeLarge;
 
 PROCEDURE TestVmergeSpeed;
@@ -1556,18 +1556,20 @@ BEGIN
     ELSE s := "x" + Strings.IntToStr(i) + nl
     END;
     Vcol.ListAdd(base, s);
-    Vcol.ListAdd(ours, s);
-    Vcol.ListAdd(theirs, s);
+    IF i = 10 THEN Vcol.ListAdd(ours, "ours" + nl)
+    ELSE Vcol.ListAdd(ours, s)
+    END;
+    IF i = 59990 THEN Vcol.ListAdd(theirs, "theirs" + nl)
+    ELSE Vcol.ListAdd(theirs, s)
+    END;
     Vcol.ListAdd(other, Strings.IntToStr(60000 + i) + nl)
   END;
-  Vcol.ListSet(ours, 10, "ours" + nl);
-  Vcol.ListSet(theirs, 59990, "theirs" + nl);
   Vmerge.MergeLines(base, ours, theirs, out, conf);
   Must((conf = 0) & (Vcol.ListGet(out, 10) = "ours" + nl) &
     (Vcol.ListGet(out, 59990) = "theirs" + nl), "speed clean");
   Vmerge.MergeLines(base, other, theirs, out, conf);
   Must(conf = 1, "speed fallback conf");
-  Vstore.PrintLn("VMERGE SPEED OK")
+  Vcol.PrintLn("VMERGE SPEED OK")
 END TestVmergeSpeed;
 
 PROCEDURE TestVnetPacks;
@@ -1583,7 +1585,7 @@ BEGIN
   Must(Vcol.ListLen(Vnet.PackAt(pl, 0)) = 2, "Pack 0 len 2");
   Must(Vcol.ListLen(Vnet.PackAt(pl, 1)) = 1, "Pack 1 len 1");
   Must(Vcol.ListLen(Vnet.PackAt(pl, 2)) = 1, "Pack 2 len 1");
-  Vstore.PrintLn("PACKS OK")
+  Vcol.PrintLn("PACKS OK")
 END TestVnetPacks;
 
 PROCEDURE TestVprog;
@@ -1651,17 +1653,17 @@ BEGIN
   Must(Vprog.Shown(), "Shown 1");
 
   Vprog.Open("upload", 5000000000, "B");
-  Vprog.BeginUpload(5000000000, "server stores the objects");
-  Vprog.OnUpload(2500000000, 5000000000);
+  Vprog.BeginSlot(0, 5000000000, "server stores the objects");
+  Vprog.SlotSent(0, 2500000000, 5000000000);
   Vprog.State(d, tot, b, nt);
-  Must((d = 2500000000) & (nt = ""), "OnUpload >4GB half");
-  Vprog.OnUpload(5000000000, 5000000000);
+  Must((d = 2500000000) & (nt = ""), "SlotSent >4GB half");
+  Vprog.SlotSent(0, 5000000000, 5000000000);
   Vprog.State(d, tot, b, nt);
   Must((d = 5000000000) & (nt = "server stores the objects"),
-    "OnUpload 100% note");
-  Vprog.ResetUpload();
+    "SlotSent 100% note");
+  Vprog.ResetSlot(0);
   Vprog.State(d, tot, b, nt);
-  Must((d = 0) & (nt = ""), "ResetUpload");
+  Must((d = 0) & (nt = ""), "ResetSlot");
   Vprog.Close();
 
   Vprog.Open("waiting", 0, "");
@@ -1673,18 +1675,17 @@ BEGIN
   g2 := Vprog.Gen();
   Must(g2 > g1, "Close bumps gen");
   Time.Sleep(600);
-  Vstore.PrintLn("VPROG OK")
+  Vcol.PrintLn("VPROG OK")
 END TestVprog;
 
 PROCEDURE TestVsig(dir: STRING);
 BEGIN
   Chdir(dir);
   Must(~Vsig.Stopped(), "not stopped");
-  Must(Vsig.ExitCode() = 130, "default exitCode 130");
   Vsig.AbortIfStopped;
   Vsig.SetOnAbort(NIL);
   Vstore.CleanupTempObjects;
-  Vstore.PrintLn("VSIG OK")
+  Vcol.PrintLn("VSIG OK")
 END TestVsig;
 
 BEGIN
@@ -1710,7 +1711,7 @@ BEGIN
   ELSIF cmd = "vcfg_write" THEN TestVcfgWrite(Os.Arg(2))
   ELSIF cmd = "vcfg_read" THEN TestVcfgRead(Os.Arg(2))
   ELSIF cmd = "vcfg_badtok" THEN
-    Vcfg.CheckToken(Os.Arg(2)); Vstore.PrintLn("OK")
+    Vcfg.CheckToken(Os.Arg(2)); Vcol.PrintLn("OK")
   ELSIF cmd = "vscan" THEN TestVscan(Os.Arg(2), Os.Arg(3))
   ELSIF cmd = "vscan_fnmatch" THEN TestVscanFnmatch
   ELSIF cmd = "vwork_mat" THEN
@@ -2351,7 +2352,8 @@ class Core(unittest.TestCase):
         self.assertFalse((sub / "leftover.tmp").exists())
         self.assertFalse(
             (repo / ".myvcs" / "objects" / ".in.1.tmp").exists())
-        self.assertFalse((repo / ".myvcs" / "fetch-1.tmp").exists())
+        # what a cut download left is kept for the next one
+        self.assertTrue((repo / ".myvcs" / "fetch-1.tmp").exists())
         self.assertFalse((repo / ".myvcs" / "push-1.tmp").exists())
         self.assertTrue((sub / ("a" * 64)).is_file())
 

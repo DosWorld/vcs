@@ -3,8 +3,8 @@ MODULE Vwork;
 (* Working copy updates: Materialize, ResumeMaterialize,
    RequireClean, RequireNoRebase, CleanupEmptyDirs. *)
 
-IMPORT Files, GO, Json, Regexp, Strings, Vcol, Vprog, Vscan, Vsig
-  , Vstore, Vvalid;
+IMPORT Files, GO, Json, Regexp, Strings, Sync, Vcol, Vprog, Vscan
+  , Vsig, Vstore, Vvalid;
 
 TYPE
   CopyJob = POINTER TO CopyJobDesc;
@@ -18,8 +18,7 @@ TYPE
     todo: Vcol.StrList;
     tree: Vcol.Map;
     jobs, results: GO.Chan;
-    aborted: BOOLEAN;
-    mu: GO.Mutex
+    aborted: Sync.AtomicBool
   END;
 
 VAR
@@ -232,25 +231,6 @@ BEGIN
   RETURN m
 END HeadTree;
 
-PROCEDURE CopyAborted(ctx: CopyCtx): BOOLEAN;
-
-  VAR
-    stop: BOOLEAN;
-
-BEGIN
-  GO.Lock(ctx.mu);
-  stop := ctx.aborted;
-  GO.Unlock(ctx.mu);
-  RETURN stop
-END CopyAborted;
-
-PROCEDURE SetCopyAborted(ctx: CopyCtx);
-BEGIN
-  GO.Lock(ctx.mu);
-  ctx.aborted := TRUE;
-  GO.Unlock(ctx.mu)
-END SetCopyAborted;
-
 PROCEDURE CopyFeeder(ctx: CopyCtx);
 
   VAR
@@ -262,7 +242,8 @@ PROCEDURE CopyFeeder(ctx: CopyCtx);
 BEGIN
   n := Vcol.ListLen(ctx.todo);
   i := 0;
-  WHILE (i < n) & ~CopyAborted(ctx) & ~Vsig.Stopped() DO
+  WHILE (i < n) & ~Sync.LoadBool(ctx.aborted) & ~Vsig.Stopped()
+    DO
     rel := Vcol.ListGet(ctx.todo, i);
     ok := Vcol.Get(ctx.tree, rel, sha);
     NEW(job);
@@ -281,7 +262,7 @@ PROCEDURE CopyWorker(ctx: CopyCtx);
 
 BEGIN
   WHILE GO.Receive(ctx.jobs, job) DO
-    IF ~CopyAborted(ctx) & ~Vsig.Stopped() THEN
+    IF ~Sync.LoadBool(ctx.aborted) & ~Vsig.Stopped() THEN
       Vstore.CheckoutObject(job.sha, job.rel, job.corrupt, job.
         err);
       Vprog.Add();
@@ -316,6 +297,7 @@ BEGIN
   nTodo := Vcol.ListLen(todo);
   IF nTodo > 0 THEN
     NEW(ctx);
+    ctx.aborted := Sync.NewAtomicBool(FALSE);
     ctx.todo := todo;
     ctx.tree := tree;
     nw := Vstore.Workers;
@@ -342,13 +324,13 @@ BEGIN
           badCorrupt := TRUE;
           badSha := job.sha
         END;
-        SetCopyAborted(ctx)
+        Sync.StoreBool(ctx.aborted, TRUE)
       ELSIF job.err # NIL THEN
         IF ~badCorrupt & (busyErr = NIL) THEN
           busyErr := job.err;
           busyRel := job.rel
         END;
-        SetCopyAborted(ctx)
+        Sync.StoreBool(ctx.aborted, TRUE)
       END
     END;
     Vsig.LeavePool;
@@ -371,17 +353,17 @@ PROCEDURE PrintListFail(title, tail: STRING; lst: Vcol.StrList);
     i, n, lim: INTEGER;
 
 BEGIN
-  Vstore.PrintLn(title);
+  Vcol.PrintLn(title);
   n := Vcol.ListLen(lst);
   lim := 10;
   IF n < lim THEN
     lim := n
   END;
   FOR i := 0 TO lim - 1 DO
-    Vstore.PrintLn("  " + Vcol.ListGet(lst, i))
+    Vcol.PrintLn("  " + Vcol.ListGet(lst, i))
   END;
   IF n > 10 THEN
-    Vstore.PrintLn("  ... and " + Strings.IntToStr(n - 10) +
+    Vcol.PrintLn("  ... and " + Strings.IntToStr(n - 10) +
       " more")
   END;
   Vstore.Fail(tail)
@@ -672,7 +654,7 @@ BEGIN
     ParseTarget(tree, head, hasHead);
     IF tree = NIL THEN
       err := Files.Remove(Vstore.TargetFile);
-      Vstore.PrintLn(Vcol.Cat("Warning: cannot finish an ",
+      Vcol.PrintLn(Vcol.Cat("Warning: cannot finish an ",
         "interrupted checkout (journal broken); check 'vcs ") +
         "status', 'vcs reset --hard' if needed.")
     ELSE
@@ -708,7 +690,7 @@ BEGIN
           "keep all files as they are (HEAD stays " + Strings.
           Slice(Vstore.GetHead(), 0, 8) + ").", changed)
       END;
-      Vstore.PrintLn("Finishing an interrupted checkout...");
+      Vcol.PrintLn("Finishing an interrupted checkout...");
       Materialize(tree, head, hasHead, current, TRUE);
       RemoveCopies(tree)
     END

@@ -1,0 +1,49 @@
+RESUME POINT, 2026-12-29
+========================
+
+Read this first, then remove the link to it from CLAUDE.md
+and delete this file.
+
+State
+-----
+- No task is open or half done; build/ is empty.
+- Programs of commit 129ba215 run on prod (/opt/vcs) and as
+  C:\bin\vcs.exe. Later commits change documents only.
+- Last work: resume of clone, pull and push (tasks 160-163).
+  Protocol: MANUAL.md, "Resume of Big Transfers"; flows:
+  PORT.MD; pitfalls: the last sections of NOTES.TXT.
+- Tests: all pass on Windows. On Linux those of resume pass
+  (test_res, test_big8, test_piece without its 60 MB test).
+
+Open
+----
+- Backlog 147: tests on macOS (no machine) and the driver
+  tests on Linux (need ogo and Go; not on prod, 951 MB RAM).
+- Asked, not answered: may a request for
+  "Expect: 100-continue" (ExpectContinueTimeout in Http) go to
+  C:\dev\ogo\docs\VCSREQ.TXT? Why: NOTES.TXT, "Resume,
+  client".
+- The history of the vcs repository on the server begins at
+  "[160] Backlog" (a68e011a): it was cut there, it seems by
+  "vcs gc 1". The 172 older commits are only in the copy
+  ~/src/vcs on prod (old HEAD 65cc7f4a): no gc there without
+  the owner's word.
+- /storage/vcs-bak-prezip on prod (3.7 GB): delete only when
+  the owner agrees; advice: keep it until 2027-01-05.
+- The template service/UPDATE.SH of the 9p project still calls
+  the removed vcs-cli.py (matter of that project).
+
+Not tested
+----------
+- Upload in pieces to prod itself (no object over 8 MB was
+  pushed there since), a full disk in the middle of a resume,
+  objects over 4 GB, macOS.
+
+Prod
+----
+- ssh -i ~/.ssh/oracle.key ubuntu@51.170.182.230; the rules in
+  ~/CLAUDE.md there are mandatory.
+- Update: push, then sh ~/update/VCS.SH there, a line on top
+  of ~/docs/HISTORY.TXT, VCS.MD if behaviour changes. Compare
+  SHA-256 of /opt/vcs with bin/linux64.
+- Tests there: small, nice, in an own folder, removed after.

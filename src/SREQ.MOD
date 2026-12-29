@@ -13,6 +13,7 @@ CONST
   TextType = "text/plain; charset=utf-8";
   JsonType = "application/json; charset=utf-8";
   HtmlType = "text/html; charset=utf-8";
+  MaxInt = 9223372036854775807;
 
 TYPE
   (* set once, before the first request *)
@@ -65,9 +66,10 @@ BEGIN
   GO.Unlock(openMu)
 END Opened;
 
-(* A new temporary file, open for writing; NIL and err. *)
+(* A new temporary file in dir ("": the private folder), open
+   for writing; NIL and err. *)
 
-PROCEDURE NewTemp*(VAR err: GO.Error): Temp;
+PROCEDURE NewTempIn*(dir: STRING; VAR err: GO.Error): Temp;
 
   VAR
     f: Files.File;
@@ -75,7 +77,7 @@ PROCEDURE NewTemp*(VAR err: GO.Error): Temp;
 
 BEGIN
   t := NIL;
-  f := Files.TempFile("", "vcs-srv-*.bin", err);
+  f := Files.TempFile(dir, "vcs-srv-*.tmp", err);
   IF err = NIL THEN
     NEW(t);
     t.name := Files.Name(f);
@@ -83,6 +85,10 @@ BEGIN
     Opened(t)
   END;
   RETURN t
+END NewTempIn;
+
+PROCEDURE NewTemp*(VAR err: GO.Error): Temp;
+  RETURN NewTempIn("", err)
 END NewTemp;
 
 (* Take over the closed temporary file name. *)
@@ -144,7 +150,8 @@ BEGIN
 END DropTemp;
 
 (* At the stop: a request cut off keeps its body or answer
-   open, and Windows cannot remove an open file. *)
+   open. Windows cannot remove an open file, and one outside
+   the private folder would stay: close and remove. *)
 
 PROCEDURE CloseTemps*;
 
@@ -157,6 +164,7 @@ BEGIN
   t := opened;
   WHILE t # NIL DO
     err := Files.Close(t.f);
+    err := Files.Remove(t.name);
     t := t.next
   END;
   opened := NIL;
@@ -213,9 +221,15 @@ BEGIN
   Send(x, status, TextType, text + 0AX)
 END Fail;
 
+PROCEDURE SendJsonAs*(x: Request; status: INTEGER; node: Json.
+  Node);
+BEGIN
+  Send(x, status, JsonType, Json.Text(node, {1}))
+END SendJsonAs;
+
 PROCEDURE SendJson*(x: Request; node: Json.Node);
 BEGIN
-  Send(x, 200, JsonType, Json.Text(node, {1}))
+  SendJsonAs(x, 200, node)
 END SendJson;
 
 PROCEDURE SendHtml*(x: Request; page: STRING);
@@ -265,32 +279,97 @@ BEGIN
   END
 END Broken;
 
+(* s is one or more digits; v is their value, the largest
+   integer if it is beyond the range. *)
+
+PROCEDURE Number*(s: STRING; VAR v: INTEGER): BOOLEAN;
+
+  VAR
+    i: INTEGER;
+    ok: BOOLEAN;
+    err: GO.Error;
+
+BEGIN
+  ok := s # "";
+  i := 0;
+  WHILE ok & (i < LEN(s)) DO
+    ok := (s[i] >= "0") & (s[i] <= "9");
+    INC(i)
+  END;
+  v := 0;
+  IF ok THEN
+    v := Strings.StrToInt(s, err);
+    IF err # NIL THEN
+      v := MaxInt
+    END
+  END;
+  RETURN ok
+END Number;
+
+(* N of "Range: bytes=N-", the only form served; else -1. *)
+
+PROCEDURE RangeStart(x: Request): INTEGER;
+
+  VAR
+    s: STRING;
+    n: INTEGER;
+
+BEGIN
+  s := Http.ReqHeader(x.r, "Range");
+  IF ~Strings.HasPrefix(s, "bytes=") OR ~Strings.HasSuffix(s, "-"
+    ) OR ~Number(Strings.Slice(s, 6, LEN(s) - 1), n) THEN
+    n := -1
+  END;
+  RETURN n
+END RangeStart;
+
 (* Send the closed temporary file t by blocks; attachment ""
-   for none. *)
+   for none. ranged: a Range of the request is honoured. *)
 
 PROCEDURE SendFile*(x: Request; t: Temp; ctype, attachment:
-  STRING);
+  STRING; ranged: BOOLEAN);
 
   VAR
     buf: Vcol.IoBuf;
-    n, size: INTEGER;
+    n, size, from, status: INTEGER;
+    total: STRING;
     err, werr: GO.Error;
 
 BEGIN
   size := 0;
+  from := -1;
   t.f := Files.Open(t.name, err);
   IF err = NIL THEN
     Opened(t);
     size := Files.Size(t.f, err)
   END;
+  IF (err = NIL) & ranged THEN
+    Http.RespHeader(x.w, "Accept-Ranges", "bytes");
+    from := RangeStart(x);
+    IF (from >= 0) & (from < size) THEN
+      err := Files.Seek(t.f, from)
+    END
+  END;
+  total := Strings.IntToStr(size);
   IF err # NIL THEN
     Internal(x, GO.Text(err))
+  ELSIF from >= size THEN
+    Http.RespHeader(x.w, "Content-Range", "bytes */" + total);
+    Fail(x, 416, "Range Not Satisfiable")
   ELSE
+    status := 200;
+    IF from >= 0 THEN
+      status := 206;
+      Http.RespHeader(x.w, "Content-Range", "bytes " + Strings.
+        IntToStr(from) + "-" + Strings.IntToStr(size - 1) + "/"
+        + total);
+      size := size - from
+    END;
     IF attachment # "" THEN
       Http.RespHeader(x.w, "Content-Disposition", Spage.Q(
         "attachment; filename=`") + attachment + Spage.Q("`"))
     END;
-    Head(x, 200, ctype, size);
+    Head(x, status, ctype, size);
     buf := Vcol.NewBuf();
     REPEAT
       Files.ReadBlock(t.f, buf.b, n, err);
@@ -484,11 +563,31 @@ BEGIN
   RETURN res
 END Auth;
 
-(* Copy the body of size bytes to t; FALSE: it came short.
-   err: the file cannot be written. *)
+(* Writing to the disk of dir failed for want of need bytes:
+   507; else as Broken. *)
 
-PROCEDURE CopyBody(x: Request; size: INTEGER; t: Temp; VAR err:
-  GO.Error): BOOLEAN;
+PROCEDURE WriteFailed*(x: Request; dir: STRING; need: INTEGER;
+  err: GO.Error);
+
+  VAR
+    free: INTEGER;
+    ferr: GO.Error;
+
+BEGIN
+  free := Files.FreeSpace(dir, ferr);
+  IF (ferr = NIL) & (free < need) THEN
+    Fail(x, 507, "No space left on the server")
+  ELSE
+    Broken(x, err)
+  END
+END WriteFailed;
+
+(* Copy the body of size bytes to t; FALSE: it came short.
+   durable: it is on the disk at the end. err: the file cannot
+   be written. *)
+
+PROCEDURE CopyBody(x: Request; size: INTEGER; t: Temp; durable:
+  BOOLEAN; VAR err: GO.Error): BOOLEAN;
 
   VAR
     buf: Vcol.IoBuf;
@@ -507,6 +606,9 @@ BEGIN
       err := Files.WriteBlock(t.f, buf.b, n)
     END
   UNTIL (rerr # NIL) OR (err # NIL) OR (n = 0);
+  IF (err = NIL) & durable THEN
+    err := Files.Sync(t.f)
+  END;
   IF err = NIL THEN
     err := CloseTemp(t)
   END;
@@ -514,10 +616,11 @@ BEGIN
 END CopyBody;
 
 (* The body, at most limit bytes, in a closed temporary file
-   of size bytes; NIL: the answer is already sent. *)
+   of size bytes; NIL: the answer is already sent. dir: where
+   the file is made and synced, "" the private folder. *)
 
-PROCEDURE ReadBody*(x: Request; limit: INTEGER; VAR size: INTEGER
-  ): Temp;
+PROCEDURE ReadBodyIn*(x: Request; dir: STRING; limit: INTEGER;
+  VAR size: INTEGER): Temp;
 
   VAR
     t: Temp;
@@ -533,12 +636,14 @@ BEGIN
     Fail(x, 413, "Payload too large (max " + Strings.IntToStr(
       limit) + " bytes)")
   ELSE
-    t := NewTemp(err);
+    t := NewTempIn(dir, err);
     whole := TRUE;
     IF err = NIL THEN
-      whole := CopyBody(x, size, t, err)
+      whole := CopyBody(x, size, t, dir # "", err)
     END;
-    IF err # NIL THEN
+    IF (err # NIL) & (dir # "") THEN
+      WriteFailed(x, dir, size, err)
+    ELSIF err # NIL THEN
       Internal(x, GO.Text(err))
     ELSIF ~whole THEN
       Fail(x, 400, "Request body is shorter than Content-Length")
@@ -549,6 +654,15 @@ BEGIN
     END
   END;
   RETURN t
+END ReadBodyIn;
+
+PROCEDURE ReadBody*(x: Request; limit: INTEGER; VAR size: INTEGER
+  ): Temp;
+  RETURN ReadBodyIn(x, "", limit, size)
 END ReadBody;
+
+PROCEDURE ZipPath*(repo: STRING): STRING;
+  RETURN Files.Join(cfg.storage, repo + ".zip")
+END ZipPath;
 
 END Sreq.

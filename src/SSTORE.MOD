@@ -6,19 +6,20 @@ MODULE Sstore;
    the zlib stream goes in as it is. A pack (AsPack) keeps
    the stream in a stored entry. *)
 
-IMPORT Arc, Files, GO, Hash, Flate, Io, Os, Sblob, Sidx, Strings
-  , Time, Vcol, Vvalid;
+IMPORT Arc, Files, GO, Hash, Io, Os, Sblob, Sidx, Strings, Time,
+  Vcol, Vvalid;
 
 CONST
   Prefix* = "objects/";
   JournalExt* = ".journal";
   JournalLen = 8;
-  SrcBytes* = 0;
-  SrcFile* = 1;
-  SrcArc* = 2;
-  SrcIdx* = 3;
+  SrcBytes = 0;
+  SrcArc = 1;
+  SrcIdx = 2;
   (* any other entry of an archive, copied as it is *)
-  SrcEntry = 4;
+  SrcEntry = 3;
+  (* a file that holds the zlib stream of a checked object *)
+  SrcFile = 4;
   (* of a zlib stream, before its deflate body *)
   HeadLen = 2;
 
@@ -39,12 +40,8 @@ TYPE
   SourceListDesc* = RECORD
     head, tail: SourceNode;
     pack: BOOLEAN;
-    arcToClose: Arc.Reader;
     idxToClose: Sidx.Archive
   END;
-
-VAR
-  sigEocd, sig64Loc, sig64Eocd, sigCd, sigLf: STRING;
 
 PROCEDURE NewSources*(): SourceList;
 
@@ -80,19 +77,6 @@ BEGIN
   nd.data := rawZlib;
   AddNode(sl, nd)
 END AddBytes;
-
-PROCEDURE AddFile*(sl: SourceList; sha, filePath: STRING);
-
-  VAR
-    nd: SourceNode;
-
-BEGIN
-  NEW(nd);
-  nd.kind := SrcFile;
-  nd.sha := sha;
-  nd.path := filePath;
-  AddNode(sl, nd)
-END AddFile;
 
 PROCEDURE AddArcEntry*(sl: SourceList; sha: STRING; r: Arc.Reader
   ; entryIdx: INTEGER);
@@ -134,6 +118,25 @@ BEGIN
   sl.tail.meta := meta
 END AddChecked;
 
+(* The object sha, its checked zlib stream in the file
+   name. *)
+
+PROCEDURE AddFile*(sl: SourceList; sha, name: STRING; meta: Sblob
+  .Meta);
+
+  VAR
+    nd: SourceNode;
+
+BEGIN
+  NEW(nd);
+  nd.kind := SrcFile;
+  nd.sha := sha;
+  nd.path := name;
+  nd.checked := TRUE;
+  nd.meta := meta;
+  AddNode(sl, nd)
+END AddFile;
+
 (* The entry name of z that is no object. *)
 
 PROCEDURE AddEntry*(sl: SourceList; name: STRING; z: Sidx.Archive
@@ -164,13 +167,6 @@ BEGIN
   END
 END OwnArchive;
 
-PROCEDURE OwnReader*(sl: SourceList; r: Arc.Reader);
-BEGIN
-  IF sl # NIL THEN
-    sl.arcToClose := r
-  END
-END OwnReader;
-
 PROCEDURE CloseSources*(sl: SourceList);
 
   VAR
@@ -181,10 +177,6 @@ BEGIN
     IF sl.idxToClose # NIL THEN
       err := Sidx.Close(sl.idxToClose);
       sl.idxToClose := NIL
-    END;
-    IF sl.arcToClose # NIL THEN
-      err := Arc.CloseReader(sl.arcToClose);
-      sl.arcToClose := NIL
     END
   END
 END CloseSources;
@@ -234,7 +226,7 @@ END SyncDir;
    none, or a broken one, written before the archive was
    touched. err: it cannot be read, so it must be kept. *)
 
-PROCEDURE ReadJournal*(zipPath: STRING; VAR offset: INTEGER; VAR
+PROCEDURE ReadJournal(zipPath: STRING; VAR offset: INTEGER; VAR
   tail: STRING; VAR err: GO.Error): BOOLEAN;
 
   VAR
@@ -264,8 +256,8 @@ BEGIN
           found := FALSE;
           endPos := LEN(tail) - 22;
           WHILE ~found & (endPos >= start) DO
-            IF Strings.Slice(tail, endPos, endPos + 4) = sigEocd
-              THEN
+            IF Strings.Slice(tail, endPos, endPos + 4) = Sidx.
+              sigEocd THEN
               cLen := Sidx.GetU16(tail, endPos + 20);
               IF endPos + 22 + cLen = LEN(tail) THEN
                 found := TRUE
@@ -509,7 +501,7 @@ BEGIN
   IF zOff THEN
     off32 := Sidx.U32Max
   END;
-  Strings.Add(cdSb, sigCd);
+  Strings.Add(cdSb, Sidx.sigCd);
   Sidx.AddU16(cdSb, ver);
   Sidx.AddU16(cdSb, ver);
   Sidx.AddU16(cdSb, 0);
@@ -550,7 +542,7 @@ BEGIN
     f32 := Sidx.U32Max
   END;
   sb := Strings.NewBuilder();
-  Strings.Add(sb, sigLf);
+  Strings.Add(sb, Sidx.sigLf);
   Sidx.AddU16(sb, ver);
   Sidx.AddU16(sb, 0);
   Sidx.AddU16(sb, method);
@@ -634,7 +626,6 @@ PROCEDURE Fetch(nd: SourceNode; f: Files.File; buf: Vcol.IoBuf;
 
   VAR
     e: Arc.Entry;
-    src: Files.File;
     b: Vvalid.Budget;
     n, size, crc: INTEGER;
     stopped, tooLarge: BOOLEAN;
@@ -648,12 +639,6 @@ BEGIN
     ELSIF nd.kind = SrcIdx THEN
       Sblob.CopyData(nd.idx, nd.sha, f, NIL, size, crc, stopped,
         err)
-    ELSIF nd.kind = SrcFile THEN
-      src := Files.Open(nd.path, err);
-      IF err = NIL THEN
-        err := Io.CopyFile(src, f, n);
-        cerr := Files.Close(src)
-      END
     ELSIF nd.kind = SrcArc THEN
       e := Arc.OpenEntry(nd.arc, nd.entryIdx, err);
       IF err = NIL THEN
@@ -764,14 +749,14 @@ PROCEDURE WriteObject(f: Files.File; nd: SourceNode; prefix,
     entryName: STRING;
     meta: Sblob.Meta;
     lhOff, body, crc: INTEGER;
-    fromPack: BOOLEAN;
     extra: Strings.Builder;
+    src: Files.File;
+    cerr: GO.Error;
 
 BEGIN
   entryName := Prefix + nd.sha;
-  fromPack := nd.checked;
   err := NIL;
-  IF fromPack THEN
+  IF nd.checked THEN
     meta := nd.meta
   ELSE
     IF scratch = NIL THEN
@@ -793,7 +778,13 @@ BEGIN
   IF err = NIL THEN
     (* of the zlib stream as it is given back *)
     crc := Sblob.CrcAdd(Sblob.ZlibHeadText(), 0);
-    IF fromPack THEN
+    IF nd.kind = SrcFile THEN
+      src := Files.Open(nd.path, err);
+      IF err = NIL THEN
+        BodyOfFile(src, f, body, buf, crc, err);
+        cerr := Files.Close(src)
+      END
+    ELSIF nd.checked THEN
       BodyOfPack(nd.arc, nd.entryIdx, f, body, buf, crc, err)
     ELSE
       BodyOfFile(scratch, f, body, buf, crc, err)
@@ -895,7 +886,7 @@ BEGIN
     needZ64 := (cdCount >= Sidx.U16Max) OR (cdSize >= Sidx.U32Max
       ) OR (cdOff >= Sidx.U32Max);
     IF needZ64 THEN
-      Strings.Add(sb, sig64Eocd);
+      Strings.Add(sb, Sidx.sig64Eocd);
       Sidx.AddU64(sb, 44);
       Sidx.AddU16(sb, 45);
       Sidx.AddU16(sb, 45);
@@ -905,7 +896,7 @@ BEGIN
       Sidx.AddU64(sb, cdCount);
       Sidx.AddU64(sb, cdSize);
       Sidx.AddU64(sb, cdOff);
-      Strings.Add(sb, sig64Loc);
+      Strings.Add(sb, Sidx.sig64Loc);
       Sidx.AddU32(sb, 0);
       Sidx.AddU64(sb, cdOff + cdSize);
       Sidx.AddU32(sb, 1)
@@ -922,7 +913,7 @@ BEGIN
     IF off32 > Sidx.U32Max THEN
       off32 := Sidx.U32Max
     END;
-    Strings.Add(sb, sigEocd);
+    Strings.Add(sb, Sidx.sigEocd);
     Sidx.AddU16(sb, 0);
     Sidx.AddU16(sb, 0);
     Sidx.AddU16(sb, cnt16);
@@ -1190,20 +1181,4 @@ BEGIN
   RETURN err
 END Append;
 
-PROCEDURE InitSigs;
-BEGIN
-  sigEocd := "PK";
-  sigEocd := sigEocd + 05X + 06X;
-  sig64Loc := "PK";
-  sig64Loc := sig64Loc + 06X + 07X;
-  sig64Eocd := "PK";
-  sig64Eocd := sig64Eocd + 06X + 06X;
-  sigCd := "PK";
-  sigCd := sigCd + 01X + 02X;
-  sigLf := "PK";
-  sigLf := sigLf + 03X + 04X
-END InitSigs;
-
-BEGIN
-  InitSigs
 END Sstore.

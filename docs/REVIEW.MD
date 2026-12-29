@@ -105,9 +105,19 @@ of the server and VEXPORT read.
   worker thread and left temporary files (task 159). Now it
   gives its error back. Test: test_down.
 
+## Simplified (step 6)
+
+- Code only tests called is gone (source kind "file", upload
+  calls without a slot, Vsig.ExitCode, Vcol.ListSet).
+- One Vcol.PrintLn, one set of ZIP signatures (SIDX), an atomic
+  flag in place of three locked ones (VSCAN, VWORK, VFETCH).
+- Unused imports, constants and exports are gone.
+- Tried and dropped: line numbers in VDIFF compared as INTEGER;
+  Json.Int made diff twice as slow.
+
 ## Open
 
-Task 155 in BACKLOG.TXT: simplify.
+Nothing.
 
 ## Checked, no finding
 

@@ -13,10 +13,12 @@ TYPE
 
 VAR
   stopped, done, said: Sync.AtomicBool;
-  stopCode, activePools: Sync.AtomicInt;
+  activePools: Sync.AtomicInt;
   mu: GO.Mutex;
   onAbort: AbortProc;
   onSignal: SigProc;
+  (* said after the line about the signal *)
+  note: STRING;
 
 PROCEDURE EnterPool*;
 
@@ -42,6 +44,13 @@ BEGIN
   onAbort := p;
   GO.Unlock(mu)
 END SetOnAbort;
+
+(* For the abort handler: one more line for the user. *)
+
+PROCEDURE SetNote*(s: STRING);
+BEGIN
+  note := s
+END SetNote;
 
 PROCEDURE Describe(sig: INTEGER; VAR name: STRING): INTEGER;
 
@@ -125,6 +134,9 @@ BEGIN
   nl := nl + 0AX;
   Os.WriteStdout(nl + "Operation cancelled (" + name +
     "). Local state preserved." + nl);
+  IF note # "" THEN
+    Os.WriteStdout(note + nl)
+  END;
   Sync.StoreBool(said, TRUE)
 END Say;
 
@@ -139,7 +151,6 @@ PROCEDURE Cancel(name: STRING; code: INTEGER);
 
 BEGIN
   IF ~Sync.SwapBool(done, TRUE) THEN
-    Sync.StoreInt(stopCode, code);
     Sync.StoreBool(stopped, TRUE);
     waited := 0;
     WHILE (Sync.LoadInt(activePools) > 0) & (waited < 200) DO
@@ -168,7 +179,6 @@ PROCEDURE Install*;
 BEGIN
   Sync.StoreBool(done, FALSE);
   Sync.StoreBool(stopped, FALSE);
-  Sync.StoreInt(stopCode, 130);
   Watch(Cancel)
 END Install;
 
@@ -181,11 +191,6 @@ PROCEDURE Stopped*(): BOOLEAN;
 BEGIN
   RETURN Sync.LoadBool(stopped)
 END Stopped;
-
-PROCEDURE ExitCode*(): INTEGER;
-BEGIN
-  RETURN Sync.LoadInt(stopCode)
-END ExitCode;
 
 PROCEDURE AbortIfStopped*;
 BEGIN
@@ -200,6 +205,6 @@ BEGIN
   stopped := Sync.NewAtomicBool(FALSE);
   done := Sync.NewAtomicBool(FALSE);
   said := Sync.NewAtomicBool(FALSE);
-  stopCode := Sync.NewAtomicInt(130);
-  activePools := Sync.NewAtomicInt(0)
+  activePools := Sync.NewAtomicInt(0);
+  note := ""
 END Vsig.

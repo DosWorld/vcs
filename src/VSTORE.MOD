@@ -16,6 +16,8 @@ CONST
   IndexFile* = ".myvcs/INDEX";
   TargetFile* = ".myvcs/TARGET";
   UnsyncedFile* = ".myvcs/UNSYNCED";
+  (* there from the start of a clone to its end *)
+  CloneFile* = ".myvcs/CLONE";
   RacyNs* = 2000000000;
   MinPrefix* = 4;
   Workers* = 8;
@@ -135,11 +137,6 @@ BEGIN
   RETURN Strings.Text(sb)
 END Plain;
 
-PROCEDURE PrintLn*(s: STRING);
-BEGIN
-  Os.WriteStdout(s + 0AX)
-END PrintLn;
-
 PROCEDURE JsonEncodeAscii*(n: Json.Node; opts: SET): STRING;
 
   VAR
@@ -175,7 +172,7 @@ END RemoveFile;
 (* Renames go one at a time: Windows is up to 80 times slower
    when several threads rename files of one folder at once. *)
 
-PROCEDURE ReplaceFile*(tmp, target: STRING): GO.Error;
+PROCEDURE ReplaceFile(tmp, target: STRING): GO.Error;
 
   VAR
     err: GO.Error;
@@ -349,7 +346,7 @@ END ExitWithSync;
 PROCEDURE Fail*(msg: STRING);
 BEGIN
   Vprog.Abort;
-  PrintLn(msg);
+  Vcol.PrintLn(msg);
   ExitWithSync(1)
 END Fail;
 
@@ -444,6 +441,20 @@ BEGIN
   END;
   RETURN ok
 END LockRepo;
+
+(* So that the folder of the copy can be removed. *)
+
+PROCEDURE UnlockRepo*;
+
+  VAR
+    err: GO.Error;
+
+BEGIN
+  IF repoLock # NIL THEN
+    err := Os.Unlock(repoLock);
+    repoLock := NIL
+  END
+END UnlockRepo;
 
 PROCEDURE ObjPath*(sha: STRING): STRING;
 BEGIN
@@ -842,7 +853,6 @@ BEGIN
   IF Files.IsDir(ObjectsDir) THEN
     CleanTmpDir(ObjectsDir)
   END;
-  RemoveTemps("fetch-");
   RemoveTemps("push-");
   RemoveTemps(".")
 END CleanupTempObjects;

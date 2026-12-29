@@ -21,6 +21,10 @@ workflow are described in MANUAL.md.
 | | interrupted push |
 | `<storage>/<repo>.zip.idx` | File history index |
 | | (a cache: may be deleted) |
+| `<storage>/pieces/` | Unfinished uploads of big |
+| `<repo>/<stream>-<size>/` | objects, one file a piece |
+| | (may be deleted while no |
+| | server runs) |
 | `<storage>/server.lock` | One server per storage |
 | `<storage>/server.run` | Names its temporary folder |
 
@@ -87,6 +91,15 @@ with "No space left on device". Set
 `Environment=TMPDIR=/var/tmp` in the unit. A push
 needs about its size there (up to `--max-body`), for
 each push running at once.
+
+Uploads in pieces (MANUAL.md, *Resume of Big
+Transfers*) use the disk of the storage instead: the
+pieces, the joined copy and the archive, 3 times the
+size together. `VCS_PIECES_MAX` (bytes, default 8 GB)
+limits the declared sizes of unfinished uploads,
+`VCS_PIECES_DAYS` (default 7) their age. A repository
+name with a trailing dot or of a device has its folder
+as `+<repo>+`.
 
 ### Example systemd unit
 

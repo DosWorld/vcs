@@ -107,6 +107,11 @@ have not been tried on a Mac yet. To install is to copy the
 binary. The server also reads `MANUAL.md` (the `/manual` page)
 from the folder of its binary.
 
+To build the programs from source you need the translator
+[Ogo Oberon-07](https://github.com/DosWorld/ogo) and the Go
+compiler, with the environment variable `GOROOT` set to the
+folder where Go is installed: README.md, *Building from Source*.
+
 ### macOS & Linux
 1. Copy the client into a folder of your `PATH` (on macOS take
    the files of `bin/macos64/`):
@@ -235,7 +240,8 @@ are created automatically on the first `vcs push`.
   requires `Authorization: Bearer <token>` for all API endpoints
   (`/<repo>/info`, `/<repo>/objects/...`, `/<repo>/push`,
   `/<repo>/objects` (POST), `/<repo>/missing`, `/<repo>/since`,
-  `/<repo>/fetch`, `/<repo>/gc`, `/repos`) and, by default, for
+  `/<repo>/fetch`, `/<repo>/gc`, `/<repo>/pieces`,
+  `/<repo>/piece`, `/<repo>/join`, `/repos`) and, by default, for
   the Web UI endpoints (`/repo/<name>`, `/blob/<name>`,
   `/history/<name>`, `/commit/<name>/<hash>`,
   `/snapshot/<name>`). The `/` dashboard and `/manual` page
@@ -299,6 +305,55 @@ users can be added without a restart.
   The client applies the same checks to fetched objects and
   before writing files to the working copy (letter case only on
   Windows and macOS, where such files would collide).
+
+### Resume of Big Transfers
+
+The server can give an object from any byte and take a big one
+in pieces; `vcs` uses both (see `vcs push` and `vcs pull`).
+
+**Download.** `GET /<repo>/objects/<sha>` answers with
+`Accept-Ranges: bytes` and takes `Range: bytes=N-` (only this
+form; any other `Range` is ignored). The answer is `206` with
+`Content-Range: bytes N-<size-1>/<size>`, or `416` with
+`Content-Range: bytes */<size>` if `N` is past the end. The
+bytes of an object are the same in every answer.
+
+**Upload.** The zlib stream of an object is named by its
+SHA-256 (`stream`) and its `size` in bytes; `sha` is the name of
+the object. It is cut into pieces of 8388608 bytes, the last one
+shorter. All three requests are `POST` and need the role
+`write`:
+
+```
+POST /<repo>/pieces   JSON {"sha", "stream", "size"}
+  -> {"stored": true}
+  -> {"stored": false, "piece": 8388608, "have": [0, ...]}
+
+POST /<repo>/piece?sha=&stream=&size=&n=
+  body: the bytes of piece n, n from 0
+  -> {"ok": true}        the same piece again is fine
+
+POST /<repo>/join     JSON as for pieces
+  -> {"stored": true}
+  -> 409 {"missing": [1, ...]}
+```
+
+`join` checks the stream and the object like a push does and
+stores it; `HEAD` does not move. Errors: `400` bad value, wrong
+length or wrong hash (the pieces are then removed), `411` no
+`Content-Length`, `413` object unpacks to more than
+`--max-unpacked`, `503` shutting down, `507` a limit or no
+space:
+
+* `size` at most `--max-body`;
+* the sizes of all unfinished streams together at most 8 GB
+  (`VCS_PIECES_MAX`, bytes);
+* at most 100 unfinished streams per repository;
+* free space at least 3 times `size` when a stream begins.
+
+A stream that got no piece for 7 days (`VCS_PIECES_DAYS`) is
+removed, at the start of the server and at most once an hour
+when pieces arrive.
 
 ### Built-in Web Interface
 * **`/` (Repositories Dashboard):** Displays cards for all hosted
@@ -391,8 +446,16 @@ leads into a copy from outside does not find that copy.
   `.myvcs/config.json` is sent only to the server of the remote
   (same scheme, host and port); for another one set `VCS_TOKEN`.
 * `vcs clone [--token <t>] <url> [dir]`: Clones a repository
-  from the server into a new folder and checks out `HEAD`. Rolls
-  back `.myvcs/` and the empty directory if the clone fails. On a
+  from the server into a new folder and checks out `HEAD`. Once
+  the server has answered with its `HEAD`, a network failure or
+  a stop signal keeps the folder: `vcs pull` in it, or the same
+  `vcs clone` again, goes on and asks only for what is missing,
+  from the last byte received
+  (also after a killed clone). `.myvcs/CLONE` marks a clone that
+  is not finished; a clone into such a folder with another
+  remote is refused. Any other failure (wrong URL or token,
+  damaged data, unsafe names) removes what the clone made; a
+  clone that goes on never removes the folder. On a
   server with tokens pass `--token <t>` (or `--token=<t>`): it is
   saved in the clone's `.myvcs/config.json`. A token on the
   command line stays in the shell history; the `VCS_TOKEN`
@@ -464,12 +527,38 @@ after SIGTERM, 149 after Ctrl+Break).
 
 ### Sync & Maintenance
 
+#### Network failures
+
+A broken connection, a time-out and the answers 502, 503 and
+504 are tried again, after pauses of 1, 2, 4, 8, 16 and then
+30 s; the line `Network error (reason); next try in 8 s` says
+why and when. A request gives up when its pauses since the last
+progress that is kept (a stored object, an accepted pack or
+piece, 64 KB more of a part, any good answer) would add up to more than the patience: 300 s,
+`VCS_PATIENCE` (environment variable: seconds, 0 to 3600). Data
+that is lost with a broken request does not count, so a link
+that always breaks ends too. Patience is for a command that
+already had a good answer from the server; before that a
+request is tried 3 times, so a wrong address or a stopped
+server is told at once. Ctrl+C ends a pause at once. Other
+errors are not tried again.
+
 * `vcs push [--force] [--dry-run]`: Uploads the missing objects
   reachable from `HEAD` in packs, several at a time.
   - `VCS_STREAMS` (environment variable): uploads at once, 1 to
     16, default 8; another value counts as 8. `1` sends the
     packs one after another. More streams help where one
     connection is slow.
+  - An object whose stored (compressed) file is over 8 MB goes
+    in pieces (see *Resume of Big Transfers*), if the server
+    takes them; the pieces are sent by the same streams and the
+    last one is followed by the join. After a break, a stop, a
+    kill or a restart only the pieces the server lacks are
+    sent. If the server cannot take pieces (an old one, no
+    room, also when it says so in the middle of the push), the
+    object goes in a pack. A join that lacks pieces
+    sends them again, at most 3 rounds. `HEAD` then goes alone
+    to `/push`, after all packs and joins.
   - A pack holds whole objects; its size is the total divided
     by the streams, from 1 to 8 MB. `VCS_PACK_MB` sets the size
     instead. Under 1 MB a push is one request.
@@ -479,11 +568,11 @@ after SIGTERM, 149 after Ctrl+Break).
     with one stream the last pack carries it.
   - Packs are built in temp files (at most one per stream), so
     memory does not grow with their size.
-  - Each request is tried 3 times on network errors. A pack
-    that still fails while other streams run goes back to them,
-    with one stream fewer. When the last stream fails, or the
-    server refuses a pack, all streams stop. A rerun sends only
-    the objects the server lacks.
+  - Network errors are tried again (see *Network failures*). A
+    pack that fails 3 times in a row while other streams run
+    goes back to them, with one stream fewer. When the last
+    stream gives up, or the server refuses a pack, all streams
+    stop. A rerun sends only the objects the server lacks.
 
   The push fails if remote `HEAD` is ahead unless `--force`
   (`-f`) is passed (overwriting remote history needs the `admin`
@@ -496,9 +585,17 @@ after SIGTERM, 149 after Ctrl+Break).
   against its hash before it is stored, so an interrupted pull
   resumes. `VCS_STREAMS` below 4 lowers the number of requests
   at once, `1` sends them one by one; more than 4 are never
-  used. Each request is tried 3 times on network errors; a
-  batch that still fails while other streams run goes back to
-  them, with one stream fewer. If local `HEAD` is
+  used. Network errors are tried again (see *Network
+  failures*); a batch that fails 3 times in a row while other
+  streams run goes back to them, with one stream fewer. Of an
+  answer that was cut, the objects that arrived whole are kept
+  and only the rest is asked again. Of the object that was cut,
+  1 MB or more of data is kept in `.myvcs/part/`, and the
+  object is asked by itself from the next byte (`Range`; a
+  server without it sends the whole). This also works in a
+  later run: after a stop or a kill the cut answer stays as
+  `.myvcs/fetch-*.tmp` and the next `pull` uses it first. A
+  `pull` that ends well leaves neither. If local `HEAD` is
   behind, fast-forwards to remote `HEAD`; if both sides have new
   commits, rebases the local commits on top of remote `HEAD` with
   a three-way file merge. Refuses to run over uncommitted

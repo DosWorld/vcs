@@ -15,6 +15,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -57,7 +58,7 @@ class Network(unittest.TestCase):
             r = vcs(d, "repos", f"http://127.0.0.1:{port}")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("Network error", r.stdout)
-        self.assertEqual(r.stdout.count("retry "), 2, r.stdout)
+        self.assertEqual(r.stdout.count("next try"), 2, r.stdout)
 
     def test_closed_without_answer(self):
         def close(c):
@@ -98,9 +99,9 @@ class CutFetch(unittest.TestCase):
     def head(self):
         return (self.dst / ".myvcs" / "HEAD").read_text()
 
-    def pull(self, cuts):
-        """Pull; the first cuts /fetch answers end at half
-        of their length."""
+    def pull(self, cuts, keep=None):
+        """Pull; the first cuts /fetch answers end after
+        keep bytes, or at half of their length."""
         fetches = []
 
         def cut(path, status, body):
@@ -109,10 +110,12 @@ class CutFetch(unittest.TestCase):
             fetches.append(path)
             if len(fetches) > cuts:
                 return status, body, None
-            return status, body[:len(body) // 2], len(body)
+            return status, body[:keep or len(body) // 2], \
+                len(body)
         url, _ = start_proxy(self, self.base, cut)
         vcs(self.dst, "remote", f"{url}/r")
-        r = vcs(self.dst, "pull")
+        with mock.patch.dict(os.environ, VCS_PATIENCE="3"):
+            r = vcs(self.dst, "pull")
         self.assertNotIn("goroutine", r.stdout + r.stderr)
         self.assertNotIn("invalid archive", r.stdout)
         return r, len(fetches)
@@ -121,14 +124,15 @@ class CutFetch(unittest.TestCase):
         r, fetches = self.pull(1)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(fetches, 2)
-        self.assertIn("retry 1/2", r.stdout)
+        self.assertIn("next try in 1 s", r.stdout)
         self.assertNotEqual(self.head(), self.old)
         self.assertEqual((self.dst / "a").read_text(), "two")
 
     def test_every_answer_cut(self):
         objects = self.dst / ".myvcs" / "objects"
         before = sorted(objects.rglob("*"))
-        r, fetches = self.pull(99)
+        # before the first object: nothing to keep
+        r, fetches = self.pull(99, 20)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertEqual(fetches, RETRIES)
         self.assertIn("Network error", r.stdout)
@@ -193,8 +197,8 @@ class Small(unittest.TestCase):
                        http("200 OK", b'{"head": ""}'))
         # the second answer is read after a retry
         r = vcs(self.d, "repos", f"http://127.0.0.1:{port}")
-        self.assertIn("retry 1/2", r.stdout)
-        self.assertEqual(r.stdout.count("retry "), 1, r.stdout)
+        self.assertIn("next try in 1 s", r.stdout)
+        self.assertEqual(r.stdout.count("next try"), 1, r.stdout)
 
     def test_repos_odd_answer(self):
         for body in (b"[1]", b'{"repos": [{"name": 1}]}',

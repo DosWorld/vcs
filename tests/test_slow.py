@@ -85,7 +85,7 @@ class Slow(unittest.TestCase):
                 start = time.monotonic()
                 out = vcs("push")
                 self.assertGreater(time.monotonic() - start, 310)
-                self.assertNotIn("retry", out)
+                self.assertNotIn("next try", out)
                 self.assertIn("Push complete", out)
             finally:
                 link.close()

@@ -37,7 +37,7 @@ BEGIN
       "(run 'vcs fsck' or 'vcs undo')."))
   END;
   IF Files.Exists(Vstore.RebaseFile) THEN
-    Vstore.PrintLn(Vcol.Cat("Pull rebase in progress: fix ",
+    Vcol.PrintLn(Vcol.Cat("Pull rebase in progress: fix ",
       "conflicts, then 'vcs pull --continue' or '--abort'."))
   END;
   lastTree := Vstore.CommitTree(head, ok);
@@ -77,7 +77,7 @@ BEGIN
     END
   END;
   IF Vcol.ListLen(paths) = 0 THEN
-    Vstore.PrintLn("Working directory clean, nothing to commit.")
+    Vcol.PrintLn("Working directory clean, nothing to commit.")
   ELSIF short THEN
     FOR i := 0 TO Vcol.ListLen(paths) - 1 DO
       p := Vcol.ListGet(kinds, i);
@@ -88,7 +88,7 @@ BEGIN
       ELSE
         cStr := "D "
       END;
-      Vstore.PrintLn(cStr + Vcol.ListGet(paths, i))
+      Vcol.PrintLn(cStr + Vcol.ListGet(paths, i))
     END
   ELSE
     useColor := Term.IsTerminal(1);
@@ -110,12 +110,12 @@ BEGIN
           cStr := esc + "[31m"
         END
       END;
-      Vstore.PrintLn("  " + cStr + "[" + p + "]" + reset + "  "
-        + Vcol.ListGet(paths, i))
+      Vcol.PrintLn("  " + cStr + "[" + p + "]" + reset + "  " +
+        Vcol.ListGet(paths, i))
     END;
     cStr := "";
     cStr := cStr + 0AX;
-    Vstore.PrintLn(cStr + Strings.IntToStr(nNew) + " new, " +
+    Vcol.PrintLn(cStr + Strings.IntToStr(nNew) + " new, " +
       Strings.IntToStr(nMod) + " modified, " + Strings.IntToStr(
       nDel) + " deleted")
   END
@@ -248,16 +248,16 @@ BEGIN
         END
       END;
       IF oldBig OR newBig THEN
-        Vstore.PrintLn(cyan + "Large file " + p + " differs" +
+        Vcol.PrintLn(cyan + "Large file " + p + " differs" +
           reset)
       ELSIF ~Vdiff.PrintUnified(p, oldData, newData) THEN
-        Vstore.PrintLn(cyan + "Binary file " + p + " differs" +
+        Vcol.PrintLn(cyan + "Binary file " + p + " differs" +
           reset)
       END
     END
   END;
   IF ~anyDiff THEN
-    Vstore.PrintLn("No differences between " + label +
+    Vcol.PrintLn("No differences between " + label +
       " and working copy.")
   END
 END Diff;
@@ -301,10 +301,10 @@ BEGIN
     ok := Vstore.LoadCommit(parent, parentCommit);
     IF parentCommit.tree = treeHash THEN
       IF Vroot.scope = "" THEN
-        Vstore.PrintLn("Nothing to commit: no changes detected.")
+        Vcol.PrintLn("Nothing to commit: no changes detected.")
       ELSE
-        Vstore.PrintLn("Nothing to commit: no changes in " +
-          Vroot.scope + "/.")
+        Vcol.PrintLn("Nothing to commit: no changes in " + Vroot.
+          scope + "/.")
       END;
       unchanged := TRUE
     END
@@ -321,8 +321,8 @@ BEGIN
       Vstore.Fail("Error: " + Vstore.FormatErr(err))
     END;
     elapsed := FLT(Time.Mono() - t0) / 1.0E9;
-    Vstore.PrintLn("[" + Strings.Slice(commitHash, 0, 8) + "] "
-      + message + " (" + Strings.IntToStr(Vcol.MapLen(tree)) +
+    Vcol.PrintLn("[" + Strings.Slice(commitHash, 0, 8) + "] " +
+      message + " (" + Strings.IntToStr(Vcol.MapLen(tree)) +
       " files, " + Strings.RealToStr(elapsed, 2) + "s)")
   END
 END Commit;
@@ -362,22 +362,21 @@ PROCEDURE PrintLogNode(nd: LogNode; oneline, stat: BOOLEAN);
 
 BEGIN
   IF ~nd.valid THEN
-    Vstore.PrintLn("commit " + Strings.Slice(nd.sha, 0, 12) +
+    Vcol.PrintLn("commit " + Strings.Slice(nd.sha, 0, 12) +
       " | <corrupted>")
   ELSIF oneline THEN
-    Vstore.PrintLn(Strings.Slice(nd.sha, 0, 8) + " " + nd.msg)
+    Vcol.PrintLn(Strings.Slice(nd.sha, 0, 8) + " " + nd.msg)
   ELSE
     author := nd.author;
     IF author = "" THEN
       author := "?"
     END;
-    Vstore.PrintLn("commit " + Strings.Slice(nd.sha, 0, 12) +
+    Vcol.PrintLn("commit " + Strings.Slice(nd.sha, 0, 12) +
       " | " + nd.ts + " | " + author + " | " + nd.msg);
     IF stat THEN
       tree := Vstore.LoadTree(nd.tree);
       n := Vcol.MapLen(tree);
-      Vstore.PrintLn("         " + Strings.IntToStr(n) + " files"
-        )
+      Vcol.PrintLn("         " + Strings.IntToStr(n) + " files")
     END
   END
 END PrintLogNode;
@@ -395,7 +394,7 @@ PROCEDURE Log*(oneline, stat, reverse: BOOLEAN);
 BEGIN
   curr := Vstore.GetHead();
   IF curr = "" THEN
-    Vstore.PrintLn("Commit history is empty.")
+    Vcol.PrintLn("Commit history is empty.")
   ELSE
     NEW(entries);
     seen := Vcol.NewMap();
@@ -456,16 +455,15 @@ BEGIN
   IF author = "" THEN
     author := "?"
   END;
-  Vstore.PrintLn("commit  " + sha);
-  Vstore.PrintLn("parent  " + parent);
-  Vstore.PrintLn("author  " + author);
-  Vstore.PrintLn("date    " + Vstore.Plain(c.timestamp));
-  Vstore.PrintLn("message " + Vstore.Plain(c.message));
-  Vstore.PrintLn("files   " + Strings.IntToStr(Vcol.MapLen(tree))
-    );
+  Vcol.PrintLn("commit  " + sha);
+  Vcol.PrintLn("parent  " + parent);
+  Vcol.PrintLn("author  " + author);
+  Vcol.PrintLn("date    " + Vstore.Plain(c.timestamp));
+  Vcol.PrintLn("message " + Vstore.Plain(c.message));
+  Vcol.PrintLn("files   " + Strings.IntToStr(Vcol.MapLen(tree)));
   keys := Vcol.SortedKeys(tree);
   FOR i := 0 TO Vcol.ListLen(keys) - 1 DO
-    Vstore.PrintLn("  " + Vcol.ListGet(keys, i))
+    Vcol.PrintLn("  " + Vcol.ListGet(keys, i))
   END
 END Show;
 
@@ -490,8 +488,8 @@ BEGIN
   current := Vwork.RequireClean("checkout", force);
   Vwork.Materialize(tree, fullHash, TRUE, current, force);
   ok := Vstore.LoadCommit(fullHash, c);
-  Vstore.PrintLn("Checked out " + Strings.Slice(fullHash, 0, 8)
-    + ": " + Vstore.Plain(c.message))
+  Vcol.PrintLn("Checked out " + Strings.Slice(fullHash, 0, 8) +
+    ": " + Vstore.Plain(c.message))
 END Checkout;
 
 PROCEDURE Undo*(force: BOOLEAN);
@@ -507,7 +505,7 @@ BEGIN
   current := Vwork.RequireClean("undo", force);
   head := Vstore.GetHead();
   IF head = "" THEN
-    Vstore.PrintLn("Nothing to undo: commit history is empty.")
+    Vcol.PrintLn("Nothing to undo: commit history is empty.")
   ELSE
     IF ~Vstore.LoadCommit(head, c) THEN
       Vstore.Fail("Error: HEAD is corrupted.")
@@ -520,12 +518,12 @@ BEGIN
     END;
     Vwork.Materialize(tree, parent, TRUE, current, force);
     IF parent = "" THEN
-      Vstore.PrintLn("Undid initial commit " + Strings.Slice(head
-        , 0, 8) + " ('" + msg + "'). History is now empty.")
+      Vcol.PrintLn("Undid initial commit " + Strings.Slice(head,
+        0, 8) + " ('" + msg + "'). History is now empty.")
     ELSE
-      Vstore.PrintLn("Undid commit " + Strings.Slice(head, 0, 8)
-        + " ('" + msg + "'); HEAD -> " + Strings.Slice(parent, 0
-        , 8) + ".")
+      Vcol.PrintLn("Undid commit " + Strings.Slice(head, 0, 8) +
+        " ('" + msg + "'); HEAD -> " + Strings.Slice(parent, 0, 8
+        ) + ".")
     END
   END
 END Undo;
@@ -574,13 +572,13 @@ BEGIN
   IF ~hasName THEN
     tags := Tags();
     IF Vcol.MapLen(tags) = 0 THEN
-      Vstore.PrintLn("No tags.")
+      Vcol.PrintLn("No tags.")
     ELSE
       keys := Vcol.SortedKeys(tags);
       FOR i := 0 TO Vcol.ListLen(keys) - 1 DO
         t := Vcol.ListGet(keys, i);
         sha := Vcol.GetOr(tags, t, "");
-        Vstore.PrintLn(t + " -> " + Strings.Slice(sha, 0, 12))
+        Vcol.PrintLn(t + " -> " + Strings.Slice(sha, 0, 12))
       END
     END
   ELSIF ~(Regexp.FullMatch(tagRx, name) & Vvalid.IsSafePath(name)
@@ -610,8 +608,8 @@ BEGIN
     IF err # NIL THEN
       Vstore.Fail("Error: " + Vstore.FormatErr(err))
     END;
-    Vstore.PrintLn("Tagged " + name + " -> " + Strings.Slice(sha
-      , 0, 12))
+    Vcol.PrintLn("Tagged " + name + " -> " + Strings.Slice(sha, 0
+      , 12))
   END
 END Tag;
 
@@ -696,7 +694,7 @@ BEGIN
     END
   END;
   IF ~anyCommit THEN
-    Vstore.PrintLn("Repository is empty (no commits).")
+    Vcol.PrintLn("Repository is empty (no commits).")
   ELSE
     problems := Vcol.NewList();
     commits := Vcol.NewMap();
@@ -718,18 +716,18 @@ BEGIN
     Vprog.Close();
     nProb := Vcol.ListLen(problems);
     IF nProb > 0 THEN
-      Vstore.PrintLn("fsck: " + Strings.IntToStr(nProb) +
+      Vcol.PrintLn("fsck: " + Strings.IntToStr(nProb) +
         " problem(s) found:");
       lim := nProb;
       IF lim > 50 THEN
         lim := 50
       END;
       FOR i := 0 TO lim - 1 DO
-        Vstore.PrintLn("  - " + Vcol.ListGet(problems, i))
+        Vcol.PrintLn("  - " + Vcol.ListGet(problems, i))
       END;
       IF nProb > 50 THEN
-        Vstore.PrintLn("  ... and " + Strings.IntToStr(nProb - 50
-          ) + " more")
+        Vcol.PrintLn("  ... and " + Strings.IntToStr(nProb - 50)
+          + " more")
       END;
       Vstore.ExitWithSync(1)
     ELSE
@@ -741,7 +739,7 @@ BEGIN
           END
         UNTIL ~Vcol.Next(cur)
       END;
-      Vstore.PrintLn("fsck: OK (" + Strings.IntToStr(Vcol.MapLen(
+      Vcol.PrintLn("fsck: OK (" + Strings.IntToStr(Vcol.MapLen(
         commits)) + " commits, " + Strings.IntToStr(okBlobs) +
         " blobs verified)")
     END
@@ -803,24 +801,24 @@ BEGIN
     END
   END;
   IF Vcol.ListLen(untracked) = 0 THEN
-    Vstore.PrintLn("No untracked files.")
+    Vcol.PrintLn("No untracked files.")
   ELSIF ~force THEN
-    Vstore.PrintLn("Would remove:");
+    Vcol.PrintLn("Would remove:");
     FOR i := 0 TO Vcol.ListLen(untracked) - 1 DO
-      Vstore.PrintLn("  " + Vcol.ListGet(untracked, i))
+      Vcol.PrintLn("  " + Vcol.ListGet(untracked, i))
     END;
-    Vstore.PrintLn("Run with -f to actually delete.")
+    Vcol.PrintLn("Run with -f to actually delete.")
   ELSE
     FOR i := 0 TO Vcol.ListLen(untracked) - 1 DO
       p := Vcol.ListGet(untracked, i);
       err := Files.Remove(p);
       IF err # NIL THEN
-        Vstore.PrintLn("Failed to remove " + p + ": " + Vstore.
+        Vcol.PrintLn("Failed to remove " + p + ": " + Vstore.
           FormatErr(err))
       END
     END;
     Vwork.CleanupEmptyDirs(tree, NIL, Vroot.scope);
-    Vstore.PrintLn("Removed " + Strings.IntToStr(Vcol.ListLen(
+    Vcol.PrintLn("Removed " + Strings.IntToStr(Vcol.ListLen(
       untracked)) + " untracked files.")
   END
 END Clean;

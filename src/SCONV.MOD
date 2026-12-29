@@ -14,18 +14,7 @@ CONST
   Slack = 65536;
   (* the largest new archive allowed, in bytes *)
   LimitVar = "VCS_CONVERT_MAX";
-
-PROCEDURE PrintLn(s: STRING);
-
-  VAR
-    line: STRING;
-
-BEGIN
-  line := s + 0AX;
-  Os.WriteStdout(line)
-END PrintLn;
-
-(* The new archive tmp of at most need bytes fits the disk,
+  (* The new archive tmp of at most need bytes fits the disk,
    or the limit set instead. *)
 
 PROCEDURE CheckSpace(tmp: STRING; need: INTEGER; VAR err: GO.
@@ -230,7 +219,7 @@ BEGIN
     files := names
   END;
   IF err # NIL THEN
-    PrintLn("FAILED: " + Sidx.ErrText(err));
+    Vcol.PrintLn("FAILED: " + Sidx.ErrText(err));
     INC(failed)
   END;
   FOR i := 0 TO Vcol.ListLen(files) - 1 DO
@@ -249,9 +238,9 @@ BEGIN
     ELSE
       INC(converted)
     END;
-    PrintLn(name + ": " + text)
+    Vcol.PrintLn(name + ": " + text)
   END;
-  PrintLn("Total: " + Strings.IntToStr(converted) +
+  Vcol.PrintLn("Total: " + Strings.IntToStr(converted) +
     " converted, " + Strings.IntToStr(skipped) +
     " already converted, " + Strings.IntToStr(failed) + " failed"
     );

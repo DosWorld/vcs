@@ -2,8 +2,8 @@ MODULE Vscan;
 
 (* Ignore rules, workspace walk and .myvcs/INDEX StatCache. *)
 
-IMPORT Files, GO, Json, Os, Regexp, Strings, Time, Vcol, Vprog,
-  Vsig, Vstore, Vvalid;
+IMPORT Files, GO, Json, Os, Regexp, Strings, Sync, Time, Vcol,
+  Vprog, Vsig, Vstore, Vvalid;
 
 TYPE
   IgnoreMatcher* = POINTER TO IgnoreMatcherDesc;
@@ -28,8 +28,8 @@ TYPE
     jobs, results: GO.Chan;
     todoRel, todoPath: Vcol.StrList;
     todoMeta: Vcol.Map;
-    store, aborted: BOOLEAN;
-    mu: GO.Mutex
+    store: BOOLEAN;
+    aborted: Sync.AtomicBool
   END;
 
 PROCEDURE AddDefaults(dst: Vcol.Map);
@@ -52,7 +52,7 @@ BEGIN
   Vcol.PutSet(dst, "*.tmp")
 END AddDefaults;
 
-PROCEDURE GetIgnoreSet*(): Vcol.Map;
+PROCEDURE GetIgnoreSet(): Vcol.Map;
 
   VAR
     m: Vcol.Map;
@@ -365,8 +365,8 @@ BEGIN
   RETURN c
 END NewStatCache;
 
-PROCEDURE Cached*(c: StatCache; rel: STRING; st: Files.Info;
-  store: BOOLEAN): STRING;
+PROCEDURE Cached(c: StatCache; rel: STRING; st: Files.Info; store
+  : BOOLEAN): STRING;
 
   VAR
     sha, res: STRING;
@@ -382,7 +382,7 @@ BEGIN
   RETURN res
 END Cached;
 
-PROCEDURE Put*(c: StatCache; rel, path, sha: STRING; knownAt:
+PROCEDURE Put(c: StatCache; rel, path, sha: STRING; knownAt:
   INTEGER; before: Files.Info);
 
   VAR
@@ -396,25 +396,6 @@ BEGIN
   END
 END Put;
 
-PROCEDURE IsAborted(ctx: ScanCtx): BOOLEAN;
-
-  VAR
-    stop: BOOLEAN;
-
-BEGIN
-  GO.Lock(ctx.mu);
-  stop := ctx.aborted;
-  GO.Unlock(ctx.mu);
-  RETURN stop
-END IsAborted;
-
-PROCEDURE SetAborted(ctx: ScanCtx);
-BEGIN
-  GO.Lock(ctx.mu);
-  ctx.aborted := TRUE;
-  GO.Unlock(ctx.mu)
-END SetAborted;
-
 PROCEDURE ScanFeeder(ctx: ScanCtx);
 
   VAR
@@ -426,7 +407,8 @@ PROCEDURE ScanFeeder(ctx: ScanCtx);
 BEGIN
   n := Vcol.ListLen(ctx.todoRel);
   i := 0;
-  WHILE (i < n) & ~IsAborted(ctx) & ~Vsig.Stopped() DO
+  WHILE (i < n) & ~Sync.LoadBool(ctx.aborted) & ~Vsig.Stopped()
+    DO
     rel := Vcol.ListGet(ctx.todoRel, i);
     path := Vcol.ListGet(ctx.todoPath, i);
     ok := Vcol.GetStat(ctx.todoMeta, rel, dummy, sz, mt);
@@ -448,7 +430,7 @@ PROCEDURE ScanWorker(ctx: ScanCtx);
 
 BEGIN
   WHILE GO.Receive(ctx.jobs, job) DO
-    IF ~IsAborted(ctx) & ~Vsig.Stopped() THEN
+    IF ~Sync.LoadBool(ctx.aborted) & ~Vsig.Stopped() THEN
       job.startNs := Time.UnixNs();
       IF ctx.store THEN
         job.sha := Vstore.StoreFile(job.path, job.err)
@@ -503,7 +485,7 @@ BEGIN
       IF err = NIL THEN
         err := job.err
       END;
-      SetAborted(ctx)
+      Sync.StoreBool(ctx.aborted, TRUE)
     ELSIF err = NIL THEN
       Vcol.Put(out, job.rel, job.sha);
       IF job.afterOk & (job.after.Size = job.before.Size) & (job.
@@ -557,6 +539,7 @@ BEGIN
   IterWorkspaceFiles(base, outRel, outPath);
   KeepOutside(c, base);
   NEW(ctx);
+  ctx.aborted := Sync.NewAtomicBool(FALSE);
   ctx.todoRel := Vcol.NewList();
   ctx.todoPath := Vcol.NewList();
   ctx.todoMeta := Vcol.NewMap();

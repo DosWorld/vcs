@@ -4,6 +4,8 @@ Test helper: run a program and measure its peak memory.
 import os
 import subprocess
 import sys
+import threading
+import time
 
 
 def _peak_nt(handle) -> int:
@@ -24,11 +26,36 @@ def _peak_nt(handle) -> int:
     return c.peak >> 20
 
 
+def _peak_linux(proc) -> int:
+    """VmHWM until the end. ru_maxrss would count what the
+    calling Python held before the exec."""
+    peak = 0
+    while proc.poll() is None:
+        try:
+            with open(f"/proc/{proc.pid}/status") as f:
+                for line in f:
+                    if line.startswith("VmHWM"):
+                        peak = max(peak, int(line.split()[1]))
+        except OSError:
+            pass
+        time.sleep(0.005)
+    return peak >> 10
+
+
 def run_peak(cmd: list, **options) -> tuple:
     """(exit code, stdout + stderr, peak MB) of cmd."""
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT,
                             text=True, **options)
+    if sys.platform.startswith("linux"):
+        out = []
+        reader = threading.Thread(
+            target=lambda: out.append(proc.stdout.read()))
+        reader.start()
+        peak = _peak_linux(proc)
+        reader.join()
+        proc.stdout.close()
+        return proc.returncode, out[0], peak
     out = proc.stdout.read()
     proc.stdout.close()
     if os.name == "nt":

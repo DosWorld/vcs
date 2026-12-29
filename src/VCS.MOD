@@ -115,7 +115,7 @@ BEGIN
     "Show this help message");
   Strings.Add(sb, "  version                   ");
   Strings.Add(sb, "Show client version");
-  Vstore.PrintLn(Strings.Text(sb))
+  Vcol.PrintLn(Strings.Text(sb))
 END CmdHelp;
 
 PROCEDURE MaxPos(cmd: STRING): INTEGER;
@@ -322,7 +322,7 @@ BEGIN
     arg1 := ""
   END;
   IF cmd = "version" THEN
-    Vstore.PrintLn(Vcol.Cat("vcs ", Version))
+    Vcol.PrintLn(Vcol.Cat("vcs ", Version))
   ELSIF cmd = "init" THEN
     Vcmd1.Init()
   ELSIF cmd = "remote" THEN
@@ -462,8 +462,9 @@ BEGIN
   IF (cmd = "commit") OR (cmd = "clean") THEN
     Vroot.CheckScope
   END;
-  (* version reads and changes nothing *)
-  IF (problem = "") & (cmd # "version") THEN
+  (* version reads and changes nothing; clone locks and checks
+     the folder it makes *)
+  IF (problem = "") & (cmd # "version") & (cmd # "clone") THEN
     IF ~Vstore.LockRepo() THEN
       Vstore.Fail(Vcol.Cat("Error: another vcs command is ",
         "running in this working copy; wait for it to ") +
@@ -472,13 +473,13 @@ BEGIN
     Vroot.CheckFiles;
     n := Vstore.MigrateObjects();
     IF n > 0 THEN
-      Vstore.PrintLn("Moved " + Strings.IntToStr(n) +
+      Vcol.PrintLn("Moved " + Strings.IntToStr(n) +
         " objects to the new layout " +
         "(.myvcs/objects/ab/<hash>).")
     END;
     n := Vstore.CheckUnsynced();
     IF n > 0 THEN
-      Vstore.PrintLn("Removed " + Strings.IntToStr(n) +
+      Vcol.PrintLn("Removed " + Strings.IntToStr(n) +
         " objects damaged by an interrupted run; they are " +
         "stored again by the next commit or pull.")
     END;

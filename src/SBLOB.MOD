@@ -362,20 +362,6 @@ BEGIN
   END
 END CopyData;
 
-PROCEDURE CopyObjectRaw*(z: Sidx.Archive; sha: STRING; dst: Files
-  .File; VAR csize: INTEGER; VAR err: GO.Error);
-
-  VAR
-    crc: INTEGER;
-    stopped: BOOLEAN;
-
-BEGIN
-  CopyData(z, sha, dst, NIL, csize, crc, stopped, err);
-  IF err # NIL THEN
-    csize := 0
-  END
-END CopyObjectRaw;
-
 (* Copy the data of the entry name to dst as it lies in the
    ZIP, and check it against the sizes and CRC-32 of info. *)
 

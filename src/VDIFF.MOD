@@ -61,7 +61,7 @@ TYPE
     out: Vcol.StrList
   END;
 
-PROCEDURE NewPairs*(): PairList;
+PROCEDURE NewPairs(): PairList;
 
   VAR
     p: PairList;
@@ -179,6 +179,8 @@ BEGIN
   END;
   RETURN arr
 END MapOneList;
+
+(* As text: Json.Int makes the search twice as slow. *)
 
 PROCEDURE IdAt(arr: Json.Node; i: INTEGER): STRING;
 

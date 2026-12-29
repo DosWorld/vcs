@@ -690,7 +690,7 @@ BEGIN
   RETURN msg
 END PackProblem;
 
-PROCEDURE PackHas*(p: Pack; sha: STRING): BOOLEAN;
+PROCEDURE PackHas(p: Pack; sha: STRING): BOOLEAN;
   RETURN (sha # "") & Vcol.Has(p.objects, sha)
 END PackHas;
 
@@ -937,7 +937,7 @@ END PackGet;
 
 (* The object is stored or being pushed. *)
 
-PROCEDURE Has*(ctx: PackCtx; sha: STRING): BOOLEAN;
+PROCEDURE Has(ctx: PackCtx; sha: STRING): BOOLEAN;
   RETURN PackHas(ctx.pack, sha) OR (ctx.stored.z # NIL) & Sidx.
     Has(ctx.stored.z, Sidx.Prefix + sha)
 END Has;

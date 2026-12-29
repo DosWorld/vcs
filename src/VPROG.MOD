@@ -113,7 +113,7 @@ BEGIN
   END
 END PickUnit;
 
-PROCEDURE SizeText*(n: INTEGER): STRING;
+PROCEDURE SizeText(n: INTEGER): STRING;
 
   VAR
     name: STRING;
@@ -498,7 +498,7 @@ BEGIN
   GO.Unlock(mu)
 END Abort;
 
-PROCEDURE AddN*(n: INTEGER);
+PROCEDURE AddN(n: INTEGER);
 BEGIN
   GO.Lock(mu);
   IF active # NIL THEN
@@ -525,11 +525,13 @@ BEGIN
   GO.Unlock(mu)
 END Received;
 
-PROCEDURE Expect*(total: INTEGER);
+(* A byte bar ends after more bytes than it has by now. *)
+
+PROCEDURE Expect*(more: INTEGER);
 BEGIN
   GO.Lock(mu);
   IF (active # NIL) & (active.unit = "B") THEN
-    active.total := total
+    active.total := active.done + more
   END;
   GO.Unlock(mu)
 END Expect;
@@ -633,23 +635,6 @@ BEGIN
   END;
   GO.Unlock(mu)
 END SlotSent;
-
-(* The same for the only upload of a bar. *)
-
-PROCEDURE BeginUpload*(payload: INTEGER; note: STRING);
-BEGIN
-  BeginSlot(0, payload, note)
-END BeginUpload;
-
-PROCEDURE ResetUpload*;
-BEGIN
-  ResetSlot(0)
-END ResetUpload;
-
-PROCEDURE OnUpload*(sent, total: INTEGER);
-BEGIN
-  SlotSent(0, sent, total)
-END OnUpload;
 
 PROCEDURE Gen*(): INTEGER;
 

@@ -11,7 +11,6 @@ IMPORT Files, Flate, GO, Hash, Os, Strings, Vcol, Vvalid;
 
 CONST
   Prefix* = "objects/";
-  ShaLen = 64;
   ObjNameLen = 72;
   RecBytes = 76;
   InfoBytes = 44;
@@ -50,7 +49,8 @@ TYPE
   END;
 
 VAR
-  sigEocd, sig64Loc, sig64Eocd, sigCd, sigLf: STRING;
+  (* the signatures of the ZIP records *)
+  sigEocd*, sig64Loc*, sig64Eocd*, sigCd*, sigLf*: STRING;
 
 PROCEDURE BadZip*(msg: STRING): GO.Error;
 

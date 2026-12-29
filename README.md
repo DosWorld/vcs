@@ -37,7 +37,7 @@ It consists of two tools:
   finished by the next command. Ctrl+C cancels at once, without
   a traceback.
 * **Reliable sync:** large pushes go in packs of 1 to 8 MB,
-  6 at a time (`VCS_STREAMS`), pulls in batches through a
+  8 at a time (`VCS_STREAMS`), pulls in batches through a
   temp file; network errors and busy
   servers (502/503/504) are retried, interrupted transfers
   resume.
@@ -57,8 +57,41 @@ Copy the binary for your system from `bin/linux64/`,
 `bin/macos64/` or `bin/win64/`: `vcs` (client), `vcs-server`
 (with `MANUAL.md` beside it) and `vcs-export`. Upgrade: replace
 the binary, restart the server. Steps and a Linux systemd unit:
-MANUAL.md, section 2. The programs are built from `src/`
-(docs/PORT.MD).
+MANUAL.md, section 2.
+
+## Building from Source
+
+Only needed to change the programs; the binaries in `bin/` are
+ready to use. The sources in `src/` are written in Oberon-07 and
+are built with the translator
+[Ogo Oberon-07](https://github.com/DosWorld/ogo), which turns
+them into Go. Required:
+
+* **Ogo Oberon-07:** `ogo` with `rt.ogo` beside it; the variable
+  `OGO` holds the path of the `ogo` program.
+* **Go** (built with 1.27.5): the environment variable `GOROOT`
+  must be set to the folder of the installed Go compiler, the
+  one that holds `bin/go`; `go env GOROOT` prints it.
+* **Python 3** for the build script and the tests.
+
+Windows (cmd):
+
+```bat
+set "GOROOT=C:\Program Files\Go"
+set "OGO=C:\ogo\bin\ogo.exe"
+python tools/BUILD.PY
+```
+
+Linux and macOS:
+
+```bash
+export GOROOT=/usr/local/go
+export OGO=$HOME/ogo/bin/ogo.linux64
+python3 tools/BUILD.PY
+```
+
+Every run builds the programs of all three systems into `bin/`;
+`--only win64` builds one. Details: docs/PORT.MD.
 
 ## Quick Start
 
@@ -104,6 +137,7 @@ vcs checkout v1.0       # restore the files of a commit
   `/manual` on vcs-server).
 * docs/ADMIN.md: server files, startup, users, repositories,
   upgrade and security checklist.
+* docs/PORT.MD: sources, build, tests, protocol.
 
 ## License
 

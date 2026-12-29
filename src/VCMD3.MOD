@@ -3,12 +3,14 @@ MODULE Vcmd3;
 (* Network and history commands: push, pull, reset, gc, clone. *)
 
 IMPORT Files, GO, Http, Json, Os, Strings, Time, Url, Vcfg, Vcmd1
-  , Vcmd2, Vcol, Vfetch, Vnet, Vprog, Vpush, Vrebase, Vstore,
-  Vwork;
+  , Vcmd2, Vcol, Vfetch, Vnet, Vprog, Vpush, Vrebase, Vroot, Vsig
+  , Vstore, Vwork;
 
 VAR
-  cloneOrigCwd, cloneDestAbs: STRING;
-  cloneMade: BOOLEAN;
+  cloneOrigCwd, cloneDestAbs, cloneDest: STRING;
+  (* the folder was made by this clone; it goes on with one that
+     was there; the server gave its HEAD; the network failed *)
+  cloneMade, cloneResumed, answered, netFailed: BOOLEAN;
 
 PROCEDURE CheckRemoteRes(status: INTEGER; body: STRING; err: GO.
   Error);
@@ -40,7 +42,7 @@ BEGIN
   localHead := Vstore.GetHead();
   t0 := Time.Mono();
   IF localHead = "" THEN
-    Vstore.PrintLn("Nothing to push: no commits.")
+    Vcol.PrintLn("Nothing to push: no commits.")
   ELSE
     Vcfg.WarnInsecureHttp();
     Vnet.RemoteInfo(remote, FALSE, remoteHead, dummyObjs, status
@@ -64,10 +66,10 @@ BEGIN
     CheckRemoteRes(status, respBody, err);
     IF (Vcol.ListLen(missing) = 0) & (remoteHead = localHead)
       THEN
-      Vstore.PrintLn("Everything up to date.")
+      Vcol.PrintLn("Everything up to date.")
     ELSIF dryRun THEN
-      Vstore.PrintLn("Would push " + Strings.IntToStr(Vcol.
-        ListLen(missing)) + " objects, HEAD -> " + Strings.Slice(
+      Vcol.PrintLn("Would push " + Strings.IntToStr(Vcol.ListLen(
+        missing)) + " objects, HEAD -> " + Strings.Slice(
         localHead, 0, 8))
     ELSE
       IF force THEN
@@ -86,8 +88,8 @@ BEGIN
         Vcol.PutInt(sizes, sha, info.Size);
         totalBytes := totalBytes + info.Size
       END;
-      Vpush.Upload(remote, url, localHead, missing, sizes,
-        totalBytes, status, respBody, err);
+      Vpush.Upload(remote, url, localHead, missing, sizes, status
+        , respBody, err);
       IF (err = NIL) & (status = 409) THEN
         Vstore.Fail(Vcol.Cat("Error: remote HEAD moved while ",
           "pushing (another user pushed).") + 0AX +
@@ -100,13 +102,13 @@ BEGIN
         serverHead := Json.Str(Json.Get(n, "head"), ok)
       END;
       IF (serverHead # "") & (serverHead # localHead) THEN
-        Vstore.PrintLn("Warning: server HEAD (" + Strings.Slice(
+        Vcol.PrintLn("Warning: server HEAD (" + Strings.Slice(
           serverHead, 0, 8) + ") differs from local (" + Strings.
           Slice(localHead, 0, 8) + ").")
       END;
       elapsed := FLT(Time.Mono() - t0) / 1.0E9;
       sizeKb := FLT(totalBytes) / 1024.0;
-      Vstore.PrintLn("Push complete: " + Strings.IntToStr(Vcol.
+      Vcol.PrintLn("Push complete: " + Strings.IntToStr(Vcol.
         ListLen(missing)) + " objects (" + Strings.RealToStr(
         sizeKb, 1) + " KB) uploaded in " + Strings.RealToStr(
         elapsed, 2) + "s, HEAD -> " + Strings.Slice(localHead, 0
@@ -127,6 +129,7 @@ BEGIN
   Vnet.RemoteInfo(remote, FALSE, head, dummy, status, respBody,
     err);
   IF (err = NIL) & (status = 200) THEN
+    answered := TRUE;
     IF head # "" THEN
       Vnet.ToPull(remote, head, missing, status, respBody, err)
     ELSE
@@ -209,8 +212,8 @@ BEGIN
     IF h = "" THEN
       h := "(empty)"
     END;
-    Vstore.PrintLn(Vcol.Cat("Dropped the interrupted checkout; "
-      , "files kept, HEAD ") + h + ".")
+    Vcol.PrintLn(Vcol.Cat("Dropped the interrupted checkout; ",
+      "files kept, HEAD ") + h + ".")
   ELSE
     IF ~hasTarget THEN
       IF mode = "hard" THEN
@@ -244,10 +247,10 @@ BEGIN
         IF err # NIL THEN
           Vstore.Fail("Error: " + Vstore.FormatErr(err))
         END;
-        Vstore.PrintLn("HEAD reset to " + Strings.Slice(targetSha
-          , 0, 12))
+        Vcol.PrintLn("HEAD reset to " + Strings.Slice(targetSha,
+          0, 12))
       ELSE
-        Vstore.PrintLn("HEAD is already at " + Strings.Slice(
+        Vcol.PrintLn("HEAD is already at " + Strings.Slice(
           targetSha, 0, 12))
       END
     ELSE
@@ -256,8 +259,8 @@ BEGIN
         Vstore.FailCorrupt(targetSha)
       END;
       Vwork.Materialize(tree, targetSha, TRUE, NIL, TRUE);
-      Vstore.PrintLn("HEAD reset to " + Strings.Slice(targetSha,
-        0, 12) + " (working tree updated)")
+      Vcol.PrintLn("HEAD reset to " + Strings.Slice(targetSha, 0
+        , 12) + " (working tree updated)")
     END
   END
 END Reset;
@@ -266,6 +269,7 @@ PROCEDURE FailPullRes(status: INTEGER; respBody: STRING; err: GO.
   Error; cloneWrap: BOOLEAN);
 BEGIN
   IF cloneWrap THEN
+    netFailed := Vnet.IsTransient(status, err);
     IF err # NIL THEN
       Vstore.Fail("Error during clone: Network error: " + Vnet.
         NetworkReason(err))
@@ -296,6 +300,10 @@ BEGIN
   ELSE
     remote := Vcfg.GetRemote();
     Vwork.RequireNoRebase();
+    IF ~cloneWrap & Files.Exists(Vstore.CloneFile) THEN
+      (* what a killed clone left *)
+      Vstore.CleanupTempObjects
+    END;
     t0 := Time.Mono();
     RemoteHead(remote, newHead, missing, status, respBody, err);
     FailPullRes(status, respBody, err, cloneWrap);
@@ -305,31 +313,34 @@ BEGIN
       short := "empty"
     END;
     IF dryRun THEN
-      Vstore.PrintLn("Would pull " + Strings.IntToStr(Vcol.
-        ListLen(missing)) + " objects, HEAD -> " + short)
+      Vcol.PrintLn("Would pull " + Strings.IntToStr(Vcol.ListLen(
+        missing)) + " objects, HEAD -> " + short)
     ELSE
       current := Vwork.RequireClean("pull", FALSE);
       FetchHead(remote, newHead, missing, status, respBody, err);
       FailPullRes(status, respBody, err, cloneWrap);
       elapsed := FLT(Time.Mono() - t0) / 1.0E9;
-      Vstore.PrintLn("Fetched " + Strings.IntToStr(Vcol.ListLen(
+      Vcol.PrintLn("Fetched " + Strings.IntToStr(Vcol.ListLen(
         missing)) + " objects in " + Strings.RealToStr(elapsed, 2
         ) + "s, remote HEAD -> " + short);
       local := Vstore.GetHead();
       IF newHead = local THEN
-        Vstore.PrintLn("Already up to date.")
+        Vcol.PrintLn("Already up to date.")
       ELSIF Vstore.IsAncestor(local, newHead) THEN
         tree := Vstore.CommitTree(newHead, ok);
         IF ~ok THEN
           Vstore.FailCorrupt(newHead)
         END;
         Vwork.Materialize(tree, newHead, TRUE, current, FALSE);
-        Vstore.PrintLn("Fast-forward to " + short + ".")
+        Vcol.PrintLn("Fast-forward to " + short + ".")
       ELSIF Vstore.IsAncestor(newHead, local) THEN
-        Vstore.PrintLn(
+        Vcol.PrintLn(
           "Local history is ahead of remote; run 'vcs push'.")
       ELSE
         Vrebase.RebaseStart(local, newHead)
+      END;
+      IF ~cloneWrap THEN
+        err := Files.Remove(Vstore.CloneFile)
       END
     END
   END
@@ -403,7 +414,7 @@ BEGIN
       IF ~Vstore.ObjectExists(tSha) THEN
         err := Files.Remove(Vcol.Cat(Vstore.TagsDir, "/") + tName
           );
-        Vstore.PrintLn("Removed tag " + tName + ": commit " +
+        Vcol.PrintLn("Removed tag " + tName + ": commit " +
           Strings.Slice(tSha, 0, 8) + " no longer exists.")
       END
     UNTIL ~Vcol.Next(cur)
@@ -425,7 +436,7 @@ PROCEDURE Gc*(keepLast: INTEGER; dryRun, force: BOOLEAN);
 BEGIN
   remote := Vcfg.GetRemote();
   IF dryRun THEN
-    Vstore.PrintLn(Vcol.Cat("Dry-run: local gc will sync ",
+    Vcol.PrintLn(Vcol.Cat("Dry-run: local gc will sync ",
       "objects with server after server-side gc."))
   ELSE
     Vwork.RequireNoRebase();
@@ -477,12 +488,17 @@ BEGIN
         "after gc; nothing removed locally."))
     END;
     nStale := GcSync(remote, newHead, valid, current, force);
-    Vstore.PrintLn("GC complete: server removed " + Strings.
+    Vcol.PrintLn("GC complete: server removed " + Strings.
       IntToStr(removed) + " objects (kept " + Strings.IntToStr(
       kept) + "), local removed " + Strings.IntToStr(nStale) +
       " objects.")
   END
 END Gc;
+
+(* The exit of a failed or stopped clone. What was received is
+   kept after a network failure or a stop signal once the server
+   has answered, and always in a folder that the clone found
+   unfinished; else what the clone made is removed. *)
 
 PROCEDURE RollbackClone;
 
@@ -490,13 +506,33 @@ PROCEDURE RollbackClone;
     lst: Files.List;
     err: GO.Error;
     i: INTEGER;
+    lost, keep: BOOLEAN;
+    note: STRING;
 
 BEGIN
-  Vstore.DropUnsynced;
-  IF cloneOrigCwd # "" THEN
-    err := Files.Chdir(cloneOrigCwd)
+  lost := netFailed OR Vsig.Stopped();
+  keep := cloneResumed OR answered & lost;
+  (* a kept clone stays the current folder: after a signal the
+     checkout may still be writing *)
+  IF ~keep THEN
+    Vstore.DropUnsynced;
+    Vstore.UnlockRepo;
+    IF cloneOrigCwd # "" THEN
+      err := Files.Chdir(cloneOrigCwd)
+    END
   END;
-  IF cloneDestAbs # "" THEN
+  IF keep THEN
+    IF lost THEN
+      note := "What was received is kept in '" + cloneDest +
+        "'. Go on with 'vcs pull' there or the same 'vcs clone'."
+        ;
+      IF Vsig.Stopped() THEN
+        Vsig.SetNote(note)
+      ELSE
+        Vcol.PrintLn(note)
+      END
+    END
+  ELSIF cloneDestAbs # "" THEN
     IF cloneMade THEN
       err := Files.RemoveAll(cloneDestAbs)
     ELSE
@@ -534,6 +570,41 @@ BEGIN
   RETURN res
 END RepoNameFromUrl;
 
+(* Bring the unfinished clone in the current folder, the lock
+   held, into the state of a copy: files a kill left behind,
+   the remote, the checkout. *)
+
+PROCEDURE ResumeClone(repoUrl, dest: STRING);
+
+  VAR
+    cfg: Json.Node;
+    n: INTEGER;
+    ok: BOOLEAN;
+
+BEGIN
+  IF Files.IsDir(Vstore.ObjectsDir) THEN
+    Vroot.CheckFiles
+  END;
+  cfg := Vcfg.LoadConfig();
+  IF Json.Has(cfg, "remote") & (Json.Str(Json.Get(cfg, "remote")
+    , ok) # Strings.TrimRight(repoUrl, "/")) THEN
+    Vstore.Fail("Error: directory '" + dest + "' holds an " +
+      "unfinished clone of " + Json.Str(Json.Get(cfg, "remote"),
+      ok) + ".")
+  END;
+  Vstore.SetBeforeExit(RollbackClone);
+  IF ~Files.IsDir(Vstore.ObjectsDir) OR ~Files.IsDir(Vstore.
+    TagsDir) OR ~Files.Exists(Vstore.HeadFile) THEN
+    Vcmd1.Init()
+  END;
+  IF ~Json.Has(cfg, "remote") THEN
+    Vcmd1.Remote(TRUE, repoUrl)
+  END;
+  n := Vstore.CheckUnsynced();
+  Vstore.CleanupTempObjects;
+  Vwork.ResumeMaterialize()
+END ResumeClone;
+
 PROCEDURE Clone*(repoUrl: STRING; hasDir: BOOLEAN; targetDir:
   STRING; hasToken: BOOLEAN; token: STRING);
 
@@ -560,43 +631,71 @@ BEGIN
     Vstore.Fail("Error: '" + dest +
       "' exists and is not a directory.")
   END;
+  cloneResumed := FALSE;
   IF Files.IsDir(dest) THEN
     lst := Files.ListDir(dest, err);
     IF err # NIL THEN
       Vstore.Fail("Error: " + Vstore.FormatErr(err))
     END;
     IF Files.Count(lst) > 0 THEN
-      Vstore.Fail("Error: directory '" + dest +
-        "' already exists and is not empty.")
+      cloneResumed := Files.Exists(Files.Join(dest, Vstore.
+        CloneFile));
+      IF ~cloneResumed THEN
+        Vstore.Fail("Error: directory '" + dest +
+          "' already exists and is not empty.")
+      END
     END
   END;
   cloneOrigCwd := Files.Getwd(err);
   IF err # NIL THEN
     Vstore.Fail("Error: " + Vstore.FormatErr(err))
   END;
+  cloneDest := dest;
   cloneDestAbs := Files.Abs(dest, err);
   IF err # NIL THEN
     cloneDestAbs := dest
   END;
   cloneMade := ~Files.Exists(dest);
-  Vstore.SetBeforeExit(RollbackClone);
+  answered := FALSE;
+  netFailed := FALSE;
+  IF ~cloneResumed THEN
+    Vstore.SetBeforeExit(RollbackClone)
+  END;
   err := Files.MakeDirAll(dest);
   IF err = NIL THEN
     err := Files.Chdir(dest)
   END;
+  IF err = NIL THEN
+    err := Files.MakeDirAll(Vstore.VcsDir)
+  END;
   IF err # NIL THEN
     Vstore.Fail("Error during clone: " + Vstore.FormatErr(err))
   END;
-  Vcmd1.Init();
-  Vcmd1.Remote(TRUE, repoUrl);
+  IF ~Vstore.LockRepo() THEN
+    (* the folder is that of the other command *)
+    Vstore.SetBeforeExit(NIL);
+    Vstore.Fail(Vcol.Cat("Error: another vcs command is ",
+      "running in this working copy; wait for it to ") +
+      "finish.")
+  END;
+  IF cloneResumed THEN
+    ResumeClone(repoUrl, dest)
+  ELSE
+    err := Vstore.AtomicWriteText(Vstore.CloneFile, "");
+    IF err # NIL THEN
+      Vstore.Fail("Error during clone: " + Vstore.FormatErr(err))
+    END;
+    Vcmd1.Init();
+    Vcmd1.Remote(TRUE, repoUrl)
+  END;
   IF hasToken THEN
     Vcmd1.SaveToken(token)
   END;
   PullCore(FALSE, "", TRUE);
   Vstore.SetBeforeExit(NIL);
-  Vstore.PrintLn("Cloned '" + repoName + "' into '" + dest + "'."
-    );
+  Vcol.PrintLn("Cloned '" + repoName + "' into '" + dest + "'.");
   Vstore.SyncObjects(TRUE);
+  err := Files.Remove(Vstore.CloneFile);
   err := Files.Chdir(cloneOrigCwd)
 END Clone;
 

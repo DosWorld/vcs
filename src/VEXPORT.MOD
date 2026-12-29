@@ -6,8 +6,8 @@ MODULE Vexport;
    the destination and renamed at the end; a failure or a stop
    signal leaves nothing behind. *)
 
-IMPORT Files, GO, Json, Os, Sblob, Shist, Sidx, Sstore, Strings,
-  Sync, Vcol, Vprog, Vsig, Vvalid;
+IMPORT Files, GO, Os, Sblob, Shist, Sidx, Sstore, Strings, Sync,
+  Vcol, Vprog, Vsig, Vvalid;
 
 CONST
   (* links followed in one path *)
@@ -23,16 +23,6 @@ VAR
   stopCode: INTEGER;
   (* the first error; "" none *)
   failure: STRING;
-
-PROCEDURE PrintLn(s: STRING);
-
-  VAR
-    line: STRING;
-
-BEGIN
-  line := s + 0AX;
-  Os.WriteStdout(line)
-END PrintLn;
 
 PROCEDURE ErrLn(s: STRING);
 
@@ -560,25 +550,27 @@ END Export;
 
 PROCEDURE Usage;
 BEGIN
-  PrintLn("Export one commit of a vcs-server repository archive")
-    ;
-  PrintLn("as plain files (no .myvcs).");
-  PrintLn("");
-  PrintLn("Usage: vcs-export <repo.zip> <dir> [commit]");
-  PrintLn("");
-  PrintLn("commit is a full hash or a unique prefix of a commit;"
+  Vcol.PrintLn(
+    "Export one commit of a vcs-server repository archive");
+  Vcol.PrintLn("as plain files (no .myvcs).");
+  Vcol.PrintLn("");
+  Vcol.PrintLn("Usage: vcs-export <repo.zip> <dir> [commit]");
+  Vcol.PrintLn("");
+  Vcol.PrintLn(
+    "commit is a full hash or a unique prefix of a commit;");
+  Vcol.PrintLn(
+    "the default is HEAD. dir must be absent or empty. The");
+  Vcol.PrintLn(
+    "files are written to a temp dir next to dir and moved");
+  Vcol.PrintLn(
+    "into place at the end: a failed export leaves nothing");
+  Vcol.PrintLn("behind. No server is needed: the archive is only"
     );
-  PrintLn("the default is HEAD. dir must be absent or empty. The"
-    );
-  PrintLn("files are written to a temp dir next to dir and moved"
-    );
-  PrintLn("into place at the end: a failed export leaves nothing"
-    );
-  PrintLn("behind. No server is needed: the archive is only");
-  PrintLn("read, never changed. If a crash left an interrupted");
-  PrintLn("push (<repo>.zip.journal), the state before that push"
-    );
-  PrintLn("is exported.")
+  Vcol.PrintLn(
+    "read, never changed. If a crash left an interrupted");
+  Vcol.PrintLn(
+    "push (<repo>.zip.journal), the state before that push");
+  Vcol.PrintLn("is exported.")
 END Usage;
 
 PROCEDURE Main;
@@ -608,7 +600,7 @@ BEGIN
     END;
     IF Export(first, Os.Arg(2), ref, sha, count) THEN
       code := 0;
-      PrintLn("Exported " + Strings.IntToStr(count) +
+      Vcol.PrintLn("Exported " + Strings.IntToStr(count) +
         " files of commit " + Vvalid.CutRunes(sha, 12) + " to "
         + Os.Arg(2))
     ELSIF failure # "" THEN

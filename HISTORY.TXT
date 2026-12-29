@@ -1,3 +1,10 @@
+2026-12-29 [pause] Documents brought up to date, resume point docs/RESUME.TXT.
+2026-12-29 [163] Push sends a big object in a pack when the server has no room for its pieces (507).
+2026-12-29 [162] Pull and clone go on inside a big object from the last byte, push from the last 8 MB piece.
+2026-12-29 [doc] README, MANUAL, PORT: building needs Ogo Oberon-07 and GOROOT.
+2026-12-29 [160] Network tries last up to 5 minutes, a broken clone is kept and goes on, whole objects of a cut answer are stored.
+2026-12-29 [161] Server gives an object from any byte (Range) and takes objects over 8 MB in pieces.
+2026-12-29 [155] Simplified: unused code, copies of PrintLn, ZIP signatures and stop flags are gone.
 2026-12-29 [146] Tests for push bars, Esc, the INDEX cache, Windows access rights, merges over 8 MB.
 2026-12-29 [159] A full disk during a pull ends it at once in plain words, not as a network error after 6 s.
 2026-12-29 [155] Checked a full disk and a 4.7 GB archive; --convert tells the lack of space in plain words.

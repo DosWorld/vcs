@@ -5,159 +5,30 @@ between the client and the server holds, cuts, refuses,
 spoils and records the /fetch requests.
 Run: python -m unittest discover -s tests
 """
-import io
 import json
 import os
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
-import urllib.error
-import urllib.request
-import zipfile
-import zlib
-from http.server import BaseHTTPRequestHandler, \
-    ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import fixlib  # noqa: E402, F401  (sets VCS_CEILING)
 from clicmd import client  # noqa: E402
 from peakrun import run_peak  # noqa: E402
+from prxutil import GROUP, NOWINDOW, STOP, STOP_CODE, WIN, \
+    Proxy, environment, hold, run_vcs, vcs, \
+    writable  # noqa: E402
 from srvutil import start_server  # noqa: E402
 
 BATCH = 250
 RETRIES = 3
 FILES = 1100
 BATCHES = 5  # of 1100 files, a tree and a commit
-WIN = os.name == "nt"
-GROUP = subprocess.CREATE_NEW_PROCESS_GROUP if WIN else 0
-STOP = signal.CTRL_BREAK_EVENT if WIN else signal.SIGTERM
-STOP_CODE = 128 + (signal.SIGBREAK if WIN else signal.SIGTERM)
-NOWINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-
-
-def environment(**more):
-    env = {k: v for k, v in os.environ.items()
-           if not k.startswith("VCS_")
-           or k == "VCS_CEILING" or k.endswith("_BIN")}
-    env["VCS_USER"] = "u"
-    env.update(more)
-    return env
-
-
-def run_vcs(cwd, *args, **env):
-    return subprocess.run(
-        [*client(), *args], cwd=cwd, env=environment(**env),
-        stdin=subprocess.DEVNULL, capture_output=True,
-        text=True, timeout=90, creationflags=NOWINDOW)
-
-
-def vcs(cwd, *args, **env):
-    r = run_vcs(cwd, *args, **env)
-    assert r.returncode == 0, r.stdout + r.stderr
-    return r.stdout
-
-
-def spoil(body):
-    """The answer with other data in its first object."""
-    with zipfile.ZipFile(io.BytesIO(body)) as z:
-        items = [(i.filename, z.read(i)) for i in z.infolist()]
-    items[0] = (items[0][0], zlib.compress(b"other data"))
-    out = io.BytesIO()
-    with zipfile.ZipFile(out, "w") as z:
-        for name, raw in items:
-            z.writestr(name, raw)
-    return out.getvalue()
-
-
-class Fetch:
-    def __init__(self, n, shas):
-        self.n, self.shas = n, shas
-
-
-class Proxy:
-    """act(fetch, running) gives None, ("status", code),
-    ("cut",) or ("spoil",) and may block to hold the
-    request; running counts the /fetch accepted before."""
-
-    def __init__(self, test, base, act=None):
-        self.seen, self.lock = [], threading.Lock()
-        self.flying = self.peak = 0
-        proxy = self
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self, data=None):
-                try:
-                    proxy.serve(self, base, act, data)
-                except OSError:
-                    pass  # the client has gone
-
-            def do_POST(self):
-                n = int(self.headers["Content-Length"])
-                self.do_GET(self.rfile.read(n))
-
-            def log_message(self, *args):
-                pass
-
-        srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        srv.daemon_threads = True
-        threading.Thread(target=srv.serve_forever,
-                         daemon=True).start()
-        test.addCleanup(srv.server_close)
-        test.addCleanup(srv.shutdown)
-        self.url = "http://127.0.0.1:%d" % srv.server_port
-
-    def serve(self, h, base, act, data):
-        fetch = action = None
-        if h.path.endswith("/fetch"):
-            with self.lock:
-                fetch = Fetch(len(self.seen) + 1, frozenset(
-                    json.loads(data)["objects"]))
-                self.seen.append(fetch)
-                running = self.flying
-                self.flying += 1
-                self.peak = max(self.peak, self.flying)
-        try:
-            if fetch and act:
-                action = act(fetch, running)
-            if action and action[0] == "status":
-                status, body = action[1], b"refused by the test"
-            else:
-                status, body = self.ask(base + h.path, data)
-        finally:
-            if fetch:
-                with self.lock:
-                    self.flying -= 1
-        kind = action[0] if action else None
-        if kind == "spoil":
-            body = spoil(body)
-        h.send_response(status)
-        h.send_header("Content-Length", str(len(body)))
-        h.end_headers()
-        h.wfile.write(body[:len(body) // 2]
-                      if kind == "cut" else body)
-
-    @staticmethod
-    def ask(url, data):
-        try:
-            with urllib.request.urlopen(
-                    urllib.request.Request(url, data)) as r:
-                return r.status, r.read()
-        except urllib.error.HTTPError as e:
-            with e:
-                return e.code, e.read()
-
-
-def hold(seconds):
-    def act(fetch, running):
-        time.sleep(seconds)
-    return act
 
 
 class Download(unittest.TestCase):
@@ -278,12 +149,12 @@ class Download(unittest.TestCase):
         proxy = Proxy(self, self.base,
                       lambda f, n: ("cut",) if f.n == 2 else None)
         out = self.clone(proxy).stdout
-        self.assertIn("retry 1/2", out)
+        self.assertIn("next try in 1 s", out)
         self.assertEqual(len(proxy.seen), BATCHES + 1)
-        self.assertEqual(len(self.batches(proxy)), BATCHES)
+        self.batches(proxy)
         cut = proxy.seen[1].shas
-        self.assertEqual(
-            sum(f.shas == cut for f in proxy.seen), 2)
+        rest = [f.shas for f in proxy.seen if f.shas < cut]
+        self.assertEqual(len(rest), 1)  # the others are kept
 
     def bad_batch(self, action):
         """Every request for the batch of the first one gets
@@ -300,7 +171,7 @@ class Download(unittest.TestCase):
         proxy = Proxy(self, self.base, act)
         dst = self.old(proxy)
         head = self.head_of(dst)
-        r = run_vcs(dst, "pull")
+        r = run_vcs(dst, "pull", VCS_PATIENCE="3")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertNotIn("goroutine", r.stdout + r.stderr)
         self.assertEqual(self.head_of(dst), head)
@@ -315,10 +186,13 @@ class Download(unittest.TestCase):
         return r.stdout, tries
 
     def test_batch_always_cut(self):
-        out, tries = self.bad_batch(("cut",))
+        # cut before the first object: nothing is kept
+        out, tries = self.bad_batch(("cut", 20))
         self.assertIn("Network error", out)
-        # the last stream may try once more, see Settle
-        self.assertIn(tries, (RETRIES, 2 * RETRIES))
+        # a stream that gives way hands the batch on; progress
+        # of others starts the pauses anew
+        self.assertGreaterEqual(tries, RETRIES)
+        self.assertLessEqual(tries, 2 * RETRIES + 1)
 
     def test_batch_always_500(self):
         out, tries = self.bad_batch(("status", 500))
@@ -340,10 +214,10 @@ class Download(unittest.TestCase):
                       lambda f, n: ("status", 503))
         dst = self.old(proxy)
         start = time.monotonic()
-        r = run_vcs(dst, "pull")
+        r = run_vcs(dst, "pull", VCS_PATIENCE="3")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertLess(time.monotonic() - start, 12)
-        self.assertLessEqual(len(proxy.seen), 4 * RETRIES)
+        self.assertLessEqual(len(proxy.seen), 4 * RETRIES + 1)
         self.no_temps(dst)
 
     def test_few_connections(self):
@@ -456,8 +330,15 @@ class Download(unittest.TestCase):
         self.check(dst)
 
     def test_stop_in_clone(self):
-        self.stop(self.dir, "clone", "URL/r", "c")
-        self.assertFalse((self.dir / "c").exists())
+        out = self.stop(self.dir, "clone", "URL/r", "c")[1]
+        self.assertIn("What was received is kept in 'c'.", out)
+        dst = self.dir / "c"
+        self.assertTrue((dst / ".myvcs" / "CLONE").exists())
+        self.no_temps(dst)
+        vcs(dst, "remote", f"{self.base}/r")
+        vcs(dst, "pull")
+        self.assertFalse((dst / ".myvcs" / "CLONE").exists())
+        self.check(dst)
 
 
 class Memory(unittest.TestCase):
@@ -488,11 +369,6 @@ class Memory(unittest.TestCase):
             finally:
                 server.kill()
                 server.wait()
-
-
-def writable(remove, path, info):
-    os.chmod(path, 0o600)
-    remove(path)
 
 
 if __name__ == "__main__":

@@ -3,7 +3,7 @@ MODULE Vcol;
 (* Heap I/O buffer, linked StrList with MergeSort,
    and Json.Node-backed Map. *)
 
-IMPORT Json, Strings;
+IMPORT Json, Os, Strings;
 
 TYPE
   IoBuf* = POINTER TO IoBufDesc;
@@ -41,6 +41,11 @@ BEGIN
   NEW(p);
   RETURN p
 END NewBuf;
+
+PROCEDURE PrintLn*(s: STRING);
+BEGIN
+  Os.WriteStdout(s + 0AX)
+END PrintLn;
 
 PROCEDURE Cat*(a, b: STRING): STRING;
   RETURN a + b
@@ -109,24 +114,6 @@ BEGIN
   END;
   RETURN Json.Str(Json.At(l.arr, i), ok)
 END ListGet;
-
-PROCEDURE ListSet*(l: StrList; i: INTEGER; s: STRING);
-
-  VAR
-    nd: StrNode;
-    k: INTEGER;
-
-BEGIN
-  ASSERT((l # NIL) & (i >= 0) & (i < l.len));
-  nd := l.head;
-  k := 0;
-  WHILE k < i DO
-    nd := nd.next;
-    INC(k)
-  END;
-  nd.val := s;
-  l.arr := NIL
-END ListSet;
 
 PROCEDURE LessStr(a, b: STRING; byDepth: BOOLEAN): BOOLEAN;
 

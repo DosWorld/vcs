@@ -31,12 +31,14 @@ PROCEDURE Init*;
     err: GO.Error;
 
 BEGIN
-  newRepo := ~Files.Exists(Vstore.VcsDir);
+  (* a clone makes .myvcs and its marker first *)
+  newRepo := ~Files.Exists(Vstore.VcsDir) OR Files.Exists(Vstore.
+    CloneFile) & ~Files.IsDir(Vstore.ObjectsDir);
   canRepair := TRUE;
   IF ~newRepo THEN
     problem := Vstore.RepoProblem();
     IF problem = "" THEN
-      Vstore.PrintLn("Repository is already initialized.");
+      Vcol.PrintLn("Repository is already initialized.");
       canRepair := FALSE
     ELSIF (Files.Exists(Vstore.VcsDir) & ~Files.IsDir(Vstore.
       VcsDir)) OR (Files.Exists(Vstore.ObjectsDir) & ~Files.IsDir
@@ -70,10 +72,10 @@ BEGIN
       Vcol.ListAdd(made, "HEAD")
     END;
     IF newRepo THEN
-      Vstore.PrintLn("Initialized empty repository in .myvcs/")
+      Vcol.PrintLn("Initialized empty repository in .myvcs/")
     ELSE
-      Vstore.PrintLn("Repaired .myvcs (created " + JoinComma(made
-        ) + ").")
+      Vcol.PrintLn("Repaired .myvcs (created " + JoinComma(made)
+        + ").")
     END
   END
 END Init;
@@ -108,9 +110,9 @@ BEGIN
   cfg := Vcfg.LoadConfig();
   IF ~hasUrl THEN
     IF Json.Has(cfg, "remote") THEN
-      Vstore.PrintLn(Json.Str(Json.Get(cfg, "remote"), ok))
+      Vcol.PrintLn(Json.Str(Json.Get(cfg, "remote"), ok))
     ELSE
-      Vstore.PrintLn(
+      Vcol.PrintLn(
         "No remote configured. Use 'vcs remote <url>'.")
     END
   ELSIF ~ValidHttpUrl(url) THEN
@@ -120,7 +122,7 @@ BEGIN
     clean := Strings.TrimRight(url, "/");
     Json.SetStr(cfg, "remote", clean);
     Vcfg.SaveConfig(cfg);
-    Vstore.PrintLn("Remote set to: " + clean)
+    Vcol.PrintLn("Remote set to: " + clean)
   END
 END Remote;
 
@@ -134,8 +136,8 @@ BEGIN
   cfg := Vcfg.LoadConfig();
   Json.SetStr(cfg, "token", secret);
   Vcfg.SaveConfig(cfg);
-  Vstore.PrintLn(
-    "Authentication token saved to .myvcs/config.json")
+  Vcol.PrintLn("Authentication token saved to .myvcs/config.json"
+    )
 END SaveToken;
 
 PROCEDURE Token*(hasArg: BOOLEAN; secret: STRING; clear: BOOLEAN)
@@ -158,17 +160,17 @@ BEGIN
         tok := Json.Str(v, ok)
       END;
       IF tok # "" THEN
-        Vstore.PrintLn("Token is set.")
+        Vcol.PrintLn("Token is set.")
       ELSIF Os.Getenv("VCS_TOKEN") # "" THEN
-        Vstore.PrintLn(
+        Vcol.PrintLn(
           "Token is set via VCS_TOKEN environment variable.")
       ELSE
-        Vstore.PrintLn("No token configured.")
+        Vcol.PrintLn("No token configured.")
       END
     ELSE
       Json.Del(cfg, "token");
       Vcfg.SaveConfig(cfg);
-      Vstore.PrintLn("Token cleared.")
+      Vcol.PrintLn("Token cleared.")
     END
   END
 END Token;
@@ -181,13 +183,13 @@ PROCEDURE User*(hasName: BOOLEAN; name: STRING);
 
 BEGIN
   IF ~hasName THEN
-    Vstore.PrintLn(Vcfg.GetUser())
+    Vcol.PrintLn(Vcfg.GetUser())
   ELSE
     cfg := Vcfg.LoadConfig();
     clean := Strings.TrimSpace(name);
     Json.SetStr(cfg, "user", clean);
     Vcfg.SaveConfig(cfg);
-    Vstore.PrintLn("Commit author set to: " + clean)
+    Vcol.PrintLn("Commit author set to: " + clean)
   END
 END User;
 
@@ -229,15 +231,15 @@ BEGIN
       "server (check the URL and token)."))
   END;
   IF Json.Len(arr) = 0 THEN
-    Vstore.PrintLn("No repositories found on the server.")
+    Vcol.PrintLn("No repositories found on the server.")
   ELSE
-    Vstore.PrintLn("Repositories on server:");
+    Vcol.PrintLn("Repositories on server:");
     FOR i := 0 TO Json.Len(arr) - 1 DO
       item := Json.At(arr, i);
       nm := Json.Str(Json.Get(item, "name"), ok1);
       hd := Json.Str(Json.Get(item, "head"), ok2);
-      Vstore.PrintLn(Vstore.Plain("  - " + nm + " (HEAD: " + hd
-        + ")"))
+      Vcol.PrintLn(Vstore.Plain("  - " + nm + " (HEAD: " + hd +
+        ")"))
     END
   END
 END Repos;

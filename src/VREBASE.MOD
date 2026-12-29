@@ -129,8 +129,8 @@ BEGIN
   Vwork.Materialize(CommitTreeOrFail(st.orig), st.orig, TRUE, NIL
     , TRUE);
   err := Files.Remove(Vstore.RebaseFile);
-  Vstore.PrintLn("Pull aborted, HEAD -> " + Strings.Slice(st.orig
-    , 0, 8) + ".")
+  Vcol.PrintLn("Pull aborted, HEAD -> " + Strings.Slice(st.orig,
+    0, 8) + ".")
 END Abort;
 
 PROCEDURE TreesEqual(a, b: Vcol.Map): BOOLEAN;
@@ -167,7 +167,7 @@ BEGIN
   curT := CommitTreeOrFail(st.cur);
   newT := Vstore.LoadTree(treeSha);
   IF (newT # NIL) & TreesEqual(curT, newT) THEN
-    Vstore.PrintLn("  skipped " + Strings.Slice(old, 0, 8) +
+    Vcol.PrintLn("  skipped " + Strings.Slice(old, 0, 8) +
       " (no changes left)")
   ELSE
     nc.tree := treeSha;
@@ -176,7 +176,7 @@ BEGIN
     nc.timestamp := c.timestamp;
     nc.message := c.message;
     st.cur := Vstore.StoreCommit(nc);
-    Vstore.PrintLn("  " + Strings.Slice(old, 0, 8) + " -> " +
+    Vcol.PrintLn("  " + Strings.Slice(old, 0, 8) + " -> " +
       Strings.Slice(st.cur, 0, 8) + " " + Vstore.Plain(c.message)
       )
   END;
@@ -211,8 +211,8 @@ BEGIN
     problem := Vvalid.TreeProblem(tree, Vvalid.CaseInsensitive())
       ;
     IF problem # "" THEN
-      Vstore.PrintLn("Error: commit " + Strings.Slice(sha, 0, 8)
-        + " cannot be replayed: " + problem + ".");
+      Vcol.PrintLn("Error: commit " + Strings.Slice(sha, 0, 8) +
+        " cannot be replayed: " + problem + ".");
       Abort(st);
       Vstore.Fail(Vcol.Cat("Rename or remove the file locally, "
         , "commit, then pull again."))
@@ -222,10 +222,10 @@ BEGIN
       st.merged := Vstore.StoreTree(tree);
       SaveRebase(st);
       Vwork.Materialize(tree, st.cur, TRUE, NIL, FALSE);
-      Vstore.PrintLn("Conflict in " + Strings.Slice(sha, 0, 8) +
+      Vcol.PrintLn("Conflict in " + Strings.Slice(sha, 0, 8) +
         " '" + Vstore.Plain(c.message) + "':");
       FOR i := 0 TO Vcol.ListLen(conflicts) - 1 DO
-        Vstore.PrintLn("  " + Vcol.ListGet(conflicts, i))
+        Vcol.PrintLn("  " + Vcol.ListGet(conflicts, i))
       END;
       Vstore.Fail(Vcol.Cat("Fix the files (remove <<<<<<< ",
         "======= >>>>>>> markers), then run") + 0AX +
@@ -238,8 +238,8 @@ BEGIN
   Vwork.Materialize(CommitTreeOrFail(head), head, TRUE, NIL,
     FALSE);
   err := Files.Remove(Vstore.RebaseFile);
-  Vstore.PrintLn("Rebase complete, HEAD -> " + Strings.Slice(head
-    , 0, 8) + ". Run 'vcs push' to publish.")
+  Vcol.PrintLn("Rebase complete, HEAD -> " + Strings.Slice(head,
+    0, 8) + ". Run 'vcs push' to publish.")
 END RebaseRun;
 
 PROCEDURE RebaseStart*(local, upstream: STRING);
@@ -261,13 +261,13 @@ BEGIN
   ELSIF Vcol.ListLen(mine) = 0 THEN
     tree := CommitTreeOrFail(upstream);
     Vwork.Materialize(tree, upstream, TRUE, NIL, FALSE);
-    Vstore.PrintLn("Remote history was rewritten (gc); HEAD -> "
-      + Strings.Slice(upstream, 0, 8) +
+    Vcol.PrintLn("Remote history was rewritten (gc); HEAD -> " +
+      Strings.Slice(upstream, 0, 8) +
       ", no local commits to replay.")
   ELSE
-    Vstore.PrintLn("Rebasing " + Strings.IntToStr(Vcol.ListLen(
-      mine)) + " local commit(s) onto " + Strings.Slice(upstream
-      , 0, 8) + "...");
+    Vcol.PrintLn("Rebasing " + Strings.IntToStr(Vcol.ListLen(mine
+      )) + " local commit(s) onto " + Strings.Slice(upstream, 0,
+      8) + "...");
     st.orig := local;
     st.cur := upstream;
     st.merged := "";
@@ -418,7 +418,7 @@ PROCEDURE RebaseResume*(abort: BOOLEAN);
 
 BEGIN
   IF ~Files.Exists(Vstore.RebaseFile) THEN
-    Vstore.PrintLn("No pull rebase in progress.")
+    Vcol.PrintLn("No pull rebase in progress.")
   ELSE
     LoadRebase(st);
     IF abort THEN
@@ -439,9 +439,9 @@ BEGIN
         END
       END;
       IF Vcol.ListLen(left) > 0 THEN
-        Vstore.PrintLn("Error: conflict markers remain in:");
+        Vcol.PrintLn("Error: conflict markers remain in:");
         FOR i := 0 TO Vcol.ListLen(left) - 1 DO
-          Vstore.PrintLn("  " + Vcol.ListGet(left, i))
+          Vcol.PrintLn("  " + Vcol.ListGet(left, i))
         END;
         Vstore.ExitWithSync(1)
       END;

@@ -117,7 +117,8 @@ VAR
   err: GO.Error;
   head, sha, data, nl: STRING;
   names: Vcol.StrList;
-  i, csize: INTEGER;
+  i, csize, crc: INTEGER;
+  stopped: BOOLEAN;
   found: BOOLEAN;
   sb: Strings.Builder;
   dst: Files.File;
@@ -148,8 +149,9 @@ BEGIN
     sha := Vcol.ListGet(names, 0);
     dst := Files.Create(Files.Join(outDir, "raw.bin"), err);
     CheckErr(err, "create raw.bin");
-    Sblob.CopyObjectRaw(z, sha, dst, csize, err);
-    CheckErr(err, "CopyObjectRaw");
+    Sblob.CopyData(z, sha, dst, NIL,
+      csize, crc, stopped, err);
+    CheckErr(err, "CopyData");
     CheckErr(Files.Close(dst), "close raw.bin");
     Strings.Add(sb, "RAW:" + sha + ":" +
       Strings.IntToStr(csize));
@@ -240,7 +242,8 @@ VAR
   data: STRING;
   found, ok: BOOLEAN;
   dst: Files.File;
-  csize: INTEGER;
+  csize, crc: INTEGER;
+  stopped: BOOLEAN;
 BEGIN
   ok := FALSE;
   z := Sidx.Open(zipPath, err);
@@ -260,8 +263,8 @@ BEGIN
       ELSE
         dst := Files.Create(zipPath + ".tmpout", err);
         CheckErr(err, "create tmpout");
-        Sblob.CopyObjectRaw(z, Vcol.ListGet(names, 0), dst,
-          csize, err);
+        Sblob.CopyData(z, Vcol.ListGet(names, 0), dst, NIL,
+      csize, crc, stopped, err);
         CheckErr(Files.Close(dst), "close tmpout");
         IF err # NIL THEN
           Must(Sidx.IsBadZip(err), "expected IsBadZip on Copy");
@@ -334,8 +337,7 @@ BEGIN
   sz := NIL;
   IF packZip # "-" THEN
     ar := Arc.Open(packZip, err);
-    CheckErr(err, "Arc.Open");
-    Sstore.OwnReader(sl, ar)
+    CheckErr(err, "Arc.Open")
   END;
   IF srcZip # "-" THEN
     sz := Sidx.Open(srcZip, err);
@@ -355,7 +357,8 @@ BEGIN
         Sstore.AddBytes(sl, sha, Files.ReadText(arg, err));
         CheckErr(err, "read bytes file")
       ELSIF kind = "file" THEN
-        Sstore.AddFile(sl, sha, arg)
+        Sstore.AddBytes(sl, sha, Files.ReadText(arg, err));
+        CheckErr(err, "read file")
       ELSIF kind = "arc" THEN
         idx := Arc.Find(ar, arg);
         Must(idx >= 0, "Arc.Find " + arg);
@@ -396,7 +399,7 @@ BEGIN
   PrintLn("STOREBIG OK")
 END CmdSstoreBig;
 
-PROCEDURE CmdSstoreFailAppend(zipPath, missingPath, sha1,
+PROCEDURE CmdSstoreFailAppend(zipPath, badPath, sha1,
   sha2: STRING);
 VAR
   sl: Sstore.SourceList;
@@ -405,7 +408,8 @@ BEGIN
   sl := Sstore.NewSources();
   Sstore.AddBytes(sl, sha1, Flate.Compress("new1", -1, err));
   CheckErr(err, "Compress");
-  Sstore.AddFile(sl, sha2, missingPath);
+  Sstore.AddBytes(sl, sha2, Files.ReadText(badPath, err));
+  CheckErr(err, "read bad");
   err := Sstore.Append(zipPath, sl, "bad-head");
   Must(err # NIL, "expected Append failure");
   PrintLn("ROLLBACK OK")
@@ -1087,9 +1091,10 @@ class ServerModules(unittest.TestCase):
         orig = zpath.read_bytes()
         s5, _ = _obj(b"new1")
         s6, _ = _obj(b"missing")
+        (w / "bad.bin").write_bytes(b"no zlib stream")
         self.assertEqual(
             self._run_drv("sstore_fail_append", zpath,
-                          w / "does_not_exist.bin", s5, s6),
+                          w / "bad.bin", s5, s6),
             "ROLLBACK OK\n")
         self.assertEqual(zpath.read_bytes(), orig)
         self.assertFalse(Path(str(zpath) + ".journal").exists())

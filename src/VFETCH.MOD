@@ -1,10 +1,11 @@
 MODULE Vfetch;
 
 (* Download of the objects of pull and clone. Up to 4 streams
-   take batches from a queue, POST each to /fetch into a temp
-   file and send it over a channel to the main thread, which
-   checks and stores the objects. The channel holds one reply
-   for each stream, so unstored files are few.
+   take jobs from a queue: a batch, POSTed to /fetch into a
+   temp file that goes over a channel to the main thread, which
+   checks and stores the objects; or an object that has a part,
+   which Vpart gets and stores. The channel holds one reply for
+   each stream, so unstored files are few.
 
    The streams share only the record Run: the queue and the
    counts under its mutex, the atomic flags and cancel. Only
@@ -12,7 +13,7 @@ MODULE Vfetch;
    sent its NIL and every temp file is gone. *)
 
 IMPORT Arc, Files, GO, Http, Json, Strings, Sync, Time, Vcol,
-  Vnet, Vprog, Vsig, Vstore, Vvalid;
+  Vnet, Vpart, Vprog, Vsig, Vstore, Vvalid;
 
 CONST
   FetchBatch* = 250;
@@ -23,6 +24,8 @@ TYPE
   BatchDesc = RECORD
     num: INTEGER;
     objs: Vcol.StrList;
+    (* the object to get by itself, else "" *)
+    part: STRING;
     next: Batch
   END;
   (* the answer to one batch; path names its temp file, ""
@@ -32,7 +35,9 @@ TYPE
     batch: Batch;
     path, body, failure: STRING;
     status: INTEGER;
-    err: GO.Error
+    err: GO.Error;
+    (* failed, but not given up: others were running *)
+    early: BOOLEAN
   END;
   Run = POINTER TO RunDesc;
   RunDesc = RECORD
@@ -42,8 +47,13 @@ TYPE
     (* set with quit: breaks the running requests *)
     cancel: Http.Cancel;
     queue: Batch;
-    (* streams running, batches downloaded *)
-    alive, fetched: INTEGER;
+    (* streams running *)
+    alive: Sync.AtomicInt;
+    (* one batch: a bar of bytes, none of objects; a stream
+       that makes a second job changes the bar to objects *)
+    single: BOOLEAN;
+    (* objects and batches of the fetch *)
+    total, count: INTEGER;
     replies: GO.Chan
   END;
   FetchJob = POINTER TO FetchJobDesc;
@@ -61,10 +71,14 @@ TYPE
     jobs, results: GO.Chan;
     (* the bar counts bytes too *)
     bytes: BOOLEAN;
-    aborted: BOOLEAN;
-    mu: GO.Mutex
+    aborted: Sync.AtomicBool
   END;
-  (* Check the entry entryIdx against sha and put it into the
+
+PROCEDURE Quitting(run: Run): BOOLEAN;
+  RETURN Sync.LoadBool(run.quit)
+END Quitting;
+
+(* Check the entry entryIdx against sha and put it into the
    store; bytes adds its size to the bar. *)
 
 PROCEDURE StorePacked(sha: STRING; r: Arc.Reader; entryIdx:
@@ -72,17 +86,13 @@ PROCEDURE StorePacked(sha: STRING; r: Arc.Reader; entryIdx:
   Error);
 
   VAR
-    tmp, dst, msg: STRING;
-    chkF: Files.File;
-    ierr, derr: GO.Error;
+    tmp, msg: STRING;
+    derr: GO.Error;
 
 BEGIN
   corrupt := FALSE;
-  tmp := "";
-  err := Files.MakeDirAll(Vstore.ObjectsDir);
+  tmp := Vpart.TempName(err);
   IF err = NIL THEN
-    tmp := Vcol.Cat(Vstore.ObjectsDir, "/.in.") + Vstore.NextTag(
-      ) + ".tmp";
     err := Arc.Extract(r, entryIdx, tmp);
     IF err # NIL THEN
       msg := GO.Text(err);
@@ -95,28 +105,7 @@ BEGIN
       IF bytes THEN
         Vprog.Received(Arc.Size(r, entryIdx))
       END;
-      chkF := Files.Open(tmp, err);
-      IF err = NIL THEN
-        IF ~Vvalid.StreamOk(sha, chkF) THEN
-          corrupt := TRUE
-        END;
-        ierr := Files.Close(chkF)
-      END
-    END
-  END;
-  IF (err = NIL) & ~corrupt THEN
-    dst := Vstore.ObjPath(sha);
-    IF ~Files.Exists(dst) THEN
-      err := Files.MakeDirAll(Files.Dir(dst));
-      IF err = NIL THEN
-        err := Vstore.MarkUnsynced(dst)
-      END;
-      IF err = NIL THEN
-        err := Vstore.Rename(tmp, dst);
-        IF (err # NIL) & Files.Exists(dst) THEN
-          err := NIL
-        END
-      END
+      Vpart.Keep(sha, tmp, corrupt, err)
     END
   END;
   IF (tmp # "") & Files.Exists(tmp) THEN
@@ -124,24 +113,74 @@ BEGIN
   END
 END StorePacked;
 
-PROCEDURE FetchAborted(ctx: FetchCtx): BOOLEAN;
+(* A job for the object sha, put before queue. *)
+
+PROCEDURE PartJob(sha: STRING; queue: Batch): Batch;
 
   VAR
-    stop: BOOLEAN;
+    job: Batch;
 
 BEGIN
-  GO.Lock(ctx.mu);
-  stop := ctx.aborted;
-  GO.Unlock(ctx.mu);
-  RETURN stop
-END FetchAborted;
+  NEW(job);
+  job.num := 0;
+  job.objs := Vcol.NewList();
+  job.part := sha;
+  job.next := queue;
+  RETURN job
+END PartJob;
 
-PROCEDURE SetFetchAborted(ctx: FetchCtx);
+(* The answer in f was cut: use what it starts with and take
+   those objects out of the batch; a part of one is a job of
+   its own. FALSE: not all of f was looked at. *)
+
+PROCEDURE Salvage(run: Run; batch: Batch; f: Files.File; t: Vnet.
+  Tries; VAR failure: STRING): BOOLEAN;
+
+  VAR
+    want: Vcol.Map;
+    rest: Vcol.StrList;
+    s, part: STRING;
+    i, got: INTEGER;
+    done: BOOLEAN;
+    err: GO.Error;
+
 BEGIN
-  GO.Lock(ctx.mu);
-  ctx.aborted := TRUE;
-  GO.Unlock(ctx.mu)
-END SetFetchAborted;
+  want := Vcol.NewMap();
+  FOR i := 0 TO Vcol.ListLen(batch.objs) - 1 DO
+    Vcol.PutSet(want, Vcol.ListGet(batch.objs, i))
+  END;
+  done := Vpart.Salvage(f, want, FALSE, ~run.single, run.quit,
+    got, part, err);
+  IF err # NIL THEN
+    failure := Vstore.FormatErr(err)
+  END;
+  IF (got > 0) OR (part # "") THEN
+    rest := Vcol.NewList();
+    FOR i := 0 TO Vcol.ListLen(batch.objs) - 1 DO
+      s := Vcol.ListGet(batch.objs, i);
+      IF Vcol.Has(want, s) THEN
+        Vcol.ListAdd(rest, s)
+      END
+    END;
+    batch.objs := rest;
+    Vnet.Gained(t)
+  END;
+  IF part # "" THEN
+    IF run.single THEN
+      (* the only stream; the main thread waits for it *)
+      run.single := FALSE;
+      Vprog.Close;
+      Vprog.Open("fetch", run.total, "obj");
+      FOR i := 1 TO got DO
+        Vprog.Add()
+      END
+    END;
+    GO.Lock(run.mu);
+    run.queue := PartJob(part, run.queue);
+    GO.Unlock(run.mu)
+  END;
+  RETURN done
+END Salvage;
 
 PROCEDURE FetchFeeder(ctx: FetchCtx);
 
@@ -154,7 +193,8 @@ PROCEDURE FetchFeeder(ctx: FetchCtx);
 BEGIN
   n := Vcol.ListLen(ctx.wantList);
   i := 0;
-  WHILE (i < n) & ~FetchAborted(ctx) & ~Vsig.Stopped() DO
+  WHILE (i < n) & ~Sync.LoadBool(ctx.aborted) & ~Vsig.Stopped()
+    DO
     sha := Vcol.ListGet(ctx.wantList, i);
     ok := Vcol.GetInt(ctx.idxMap, sha, idx);
     NEW(job);
@@ -173,7 +213,7 @@ PROCEDURE FetchWorker(ctx: FetchCtx);
 
 BEGIN
   WHILE GO.Receive(ctx.jobs, job) DO
-    IF ~FetchAborted(ctx) & ~Vsig.Stopped() THEN
+    IF ~Sync.LoadBool(ctx.aborted) & ~Vsig.Stopped() THEN
       StorePacked(job.sha, ctx.r, job.idx, ctx.bytes, job.corrupt
         , job.err);
       Vprog.Add();
@@ -222,7 +262,7 @@ BEGIN
           res := "Error: " + Vstore.FormatErr(job.err)
         END
       END;
-      SetFetchAborted(ctx)
+      Sync.StoreBool(ctx.aborted, TRUE)
     END
   END;
   RETURN res
@@ -247,17 +287,22 @@ PROCEDURE StoreReply(rep: Reply; single: BOOLEAN; VAR got:
 BEGIN
   got := 0;
   res := "";
-  r := Arc.Open(rep.path, err);
+  r := NIL;
+  err := NIL;
+  IF rep.path # "" THEN
+    r := Arc.Open(rep.path, err)
+  END;
   IF err # NIL THEN
     res := Vcol.Cat("Error: server returned invalid ",
       "archive. HEAD not updated.")
-  ELSE
+  ELSIF r # NIL THEN
     wantMap := Vcol.NewMap();
     FOR i := 0 TO Vcol.ListLen(rep.batch.objs) - 1 DO
       Vcol.PutSet(wantMap, Vcol.ListGet(rep.batch.objs, i))
     END;
     idxMap := Vcol.NewMap();
     NEW(ctx);
+    ctx.aborted := Sync.NewAtomicBool(FALSE);
     ctx.r := r;
     ctx.wantList := Vcol.NewList();
     ctx.idxMap := idxMap;
@@ -287,10 +332,6 @@ BEGIN
   RETURN res
 END StoreReply;
 
-PROCEDURE Quitting(run: Run): BOOLEAN;
-  RETURN Sync.LoadBool(run.quit)
-END Quitting;
-
 PROCEDURE Stop(run: Run);
 BEGIN
   Sync.StoreBool(run.quit, TRUE);
@@ -315,39 +356,31 @@ PROCEDURE Failed(rep: Reply): BOOLEAN;
     400)
 END Failed;
 
-(* The next batch and the count of downloads so far; FALSE
-   ends the calling stream. *)
+(* The next batch; FALSE ends the calling stream. *)
 
-PROCEDURE Take(run: Run; VAR batch: Batch; VAR fetched: INTEGER)
-  : BOOLEAN;
+PROCEDURE Take(run: Run; VAR batch: Batch): BOOLEAN;
 
   VAR
     ok: BOOLEAN;
+    n: INTEGER;
 
 BEGIN
   GO.Lock(run.mu);
   ok := (run.queue # NIL) & ~Quitting(run);
   IF ok THEN
     batch := run.queue;
-    run.queue := batch.next;
-    fetched := run.fetched
+    run.queue := batch.next
   ELSE
-    DEC(run.alive)
+    n := Sync.AddInt(run.alive, -1)
   END;
   GO.Unlock(run.mu);
   RETURN ok
 END Take;
 
-(* POST /fetch for a batch into a temp file. *)
-
-PROCEDURE Download(run: Run; batch: Batch): Reply;
+PROCEDURE NewReply(batch: Batch): Reply;
 
   VAR
     rep: Reply;
-    obj, arr: Json.Node;
-    f: Files.File;
-    i: INTEGER;
-    err, cerr, derr: GO.Error;
 
 BEGIN
   NEW(rep);
@@ -355,24 +388,66 @@ BEGIN
   rep.path := "";
   rep.body := "";
   rep.failure := "";
+  rep.status := 200;
+  rep.early := FALSE;
+  RETURN rep
+END NewReply;
+
+(* POST /fetch for a batch into a temp file. Of a cut answer
+   what can be used is kept and the rest is asked again. A cut
+   answer that was not looked at stays for the next run. *)
+
+PROCEDURE Download(run: Run; batch: Batch; t: Vnet.Tries): Reply;
+
+  VAR
+    rep: Reply;
+    obj, arr: Json.Node;
+    f: Files.File;
+    i: INTEGER;
+    again, unused: BOOLEAN;
+    err, cerr, derr: GO.Error;
+
+BEGIN
+  rep := NewReply(batch);
+  unused := FALSE;
   f := Files.TempFile(Vstore.VcsDir, "fetch-*.tmp", err);
   IF err # NIL THEN
     rep.failure := Vstore.FormatErr(err)
   ELSE
     rep.path := Files.Name(f);
-    arr := Json.NewArr();
-    FOR i := 0 TO Vcol.ListLen(batch.objs) - 1 DO
-      Json.Add(arr, Json.NewStr(Vcol.ListGet(batch.objs, i)))
+    again := ~Quitting(run);
+    WHILE again DO
+      arr := Json.NewArr();
+      FOR i := 0 TO Vcol.ListLen(batch.objs) - 1 DO
+        Json.Add(arr, Json.NewStr(Vcol.ListGet(batch.objs, i)))
+      END;
+      obj := Json.NewObj();
+      Json.Set(obj, "objects", arr);
+      Vnet.PostOnce(run.url + "/fetch", Json.Text(obj, {1}),
+        "application/json", f, run.cancel, rep.status, rep.body,
+        rep.err);
+      again := FALSE;
+      unused := FALSE;
+      IF rep.status = Vnet.DiskError THEN
+        rep.failure := Vstore.FormatErr(rep.err)
+      ELSIF Failed(rep) THEN
+        IF (rep.err # NIL) & (rep.status >= 200) & (rep.status <
+          300) THEN
+          unused := ~Salvage(run, batch, f, t, rep.failure)
+        END;
+        IF Vcol.ListLen(batch.objs) = 0 THEN
+          (* nothing but the rest of the pack was cut *)
+          rep.status := 200;
+          rep.err := NIL
+        ELSIF rep.failure = "" THEN
+          again := Vnet.Again(t, rep.status, rep.err)
+        END
+      END
     END;
-    obj := Json.NewObj();
-    Json.Set(obj, "objects", arr);
-    Vnet.PostTo(run.url, Json.Text(obj, {1}), "application/json"
-      , f, run.quit, run.cancel, rep.status, rep.body, rep.err);
     cerr := Files.Close(f);
-    IF rep.status = Vnet.DiskError THEN
-      rep.failure := Vstore.FormatErr(rep.err)
-    END;
-    IF Failed(rep) THEN
+    IF unused THEN
+      rep.path := ""
+    ELSIF Failed(rep) OR (Vcol.ListLen(batch.objs) = 0) THEN
       derr := Files.Remove(rep.path);
       rep.path := ""
     END
@@ -380,33 +455,55 @@ BEGIN
   RETURN rep
 END Download;
 
-(* What a stream does with a reply: send it or put the batch
-   back, then go on or end. A transient failure while others
-   run ends the stream. The last one tries again if a batch
-   came through meanwhile: the server works, and the streams
-   that left may have freed it. *)
+(* Do one job of the queue. *)
 
-PROCEDURE Settle(run: Run; rep: Reply; fetched: INTEGER; VAR send
-  , stay: BOOLEAN);
+PROCEDURE Perform(run: Run; batch: Batch; t: Vnet.Tries): Reply;
+
+  VAR
+    rep: Reply;
+
+BEGIN
+  Vnet.Renew(t);
+  IF batch.part = "" THEN
+    rep := Download(run, batch, t)
+  ELSE
+    rep := NewReply(batch);
+    Vpart.Get(run.url, batch.part, t, run.quit, run.cancel, rep.
+      status, rep.body, rep.failure, rep.err)
+  END;
+  rep.early := ~t.over;
+  RETURN rep
+END Perform;
+
+(* What a stream does with a reply: send it or put the batch
+   back, then go on or end. A transient failure ends a stream
+   while others run; if they ended after it had given way, it
+   goes on. *)
+
+PROCEDURE Settle(run: Run; rep: Reply; VAR send, stay: BOOLEAN);
+
+  VAR
+    others: BOOLEAN;
+    n: INTEGER;
+
 BEGIN
   send := TRUE;
   stay := TRUE;
   GO.Lock(run.mu);
-  IF ~Failed(rep) THEN
-    INC(run.fetched)
-  ELSE
+  IF Failed(rep) THEN
+    stay := FALSE;
     IF (rep.failure = "") & ~Quitting(run) & Vnet.IsTransient(rep
-      .status, rep.err) & ((run.alive > 1) OR (run.fetched #
-      fetched)) THEN
-      rep.batch.next := run.queue;
-      run.queue := rep.batch;
-      send := FALSE;
-      stay := run.alive = 1
-    ELSE
-      stay := FALSE
+      .status, rep.err) THEN
+      others := Sync.LoadInt(run.alive) > 1;
+      IF others OR rep.early THEN
+        rep.batch.next := run.queue;
+        run.queue := rep.batch;
+        send := FALSE;
+        stay := ~others
+      END
     END;
     IF ~stay THEN
-      DEC(run.alive)
+      n := Sync.AddInt(run.alive, -1)
     END
   END;
   GO.Unlock(run.mu)
@@ -419,14 +516,15 @@ PROCEDURE Work(run: Run);
   VAR
     batch: Batch;
     rep: Reply;
-    fetched: INTEGER;
     send, stay: BOOLEAN;
+    t: Vnet.Tries;
 
 BEGIN
+  t := Vnet.NewTries(run.quit, run.alive);
   stay := TRUE;
-  WHILE stay & Take(run, batch, fetched) DO
-    rep := Download(run, batch);
-    Settle(run, rep, fetched, send, stay);
+  WHILE stay & Take(run, batch) DO
+    rep := Perform(run, batch, t);
+    Settle(run, rep, send, stay);
     IF send THEN
       GO.Send(run.replies, rep)
     END
@@ -452,6 +550,7 @@ BEGIN
       INC(count);
       batch.num := count;
       batch.objs := Vcol.NewList();
+      batch.part := "";
       IF head = NIL THEN
         head := batch
       ELSE
@@ -464,19 +563,19 @@ BEGIN
   RETURN head
 END Batches;
 
-(* Fetch the n objects of the queued batches. A failure of
-   the server or the network is the result; other failures
-   and a stop signal end the program here. *)
+(* Do the queued jobs: n objects in all, count batches, jobs
+   jobs. A failure of the server or the network is the result;
+   other failures and a stop signal end the program here. *)
 
-PROCEDURE Execute(remote: STRING; queue: Batch; count, n: INTEGER
-  ; VAR status: INTEGER; VAR respBody: STRING; VAR err: GO.Error)
-  ;
+PROCEDURE Execute(remote: STRING; queue: Batch; count, jobs, n:
+  INTEGER; VAR status: INTEGER; VAR respBody: STRING; VAR err: GO
+  .Error);
 
   VAR
     run: Run;
     rep: Reply;
     i, streams, ended, got, lost: INTEGER;
-    single, down, ok: BOOLEAN;
+    down, ok: BOOLEAN;
     msg: STRING;
     derr: GO.Error;
 
@@ -485,24 +584,25 @@ BEGIN
   IF streams > MaxStreams THEN
     streams := MaxStreams
   END;
-  IF streams > count THEN
-    streams := count
+  IF streams > jobs THEN
+    streams := jobs
   END;
-  single := count = 1;
   NEW(run);
-  run.url := remote + "/fetch";
+  run.url := remote;
   run.quit := Sync.NewAtomicBool(FALSE);
   run.done := Sync.NewAtomicBool(FALSE);
   run.cancel := Http.NewCancel();
   run.queue := queue;
-  run.alive := streams;
-  run.fetched := 0;
+  run.alive := Sync.NewAtomicInt(streams);
+  run.single := (count = 1) & (jobs = 1);
+  run.total := n;
+  run.count := count;
   GO.Open(run.replies, streams);
   msg := "";
   lost := 0;
   Vsig.EnterPool;
-  down := single;
-  IF single THEN
+  down := run.single;
+  IF run.single THEN
     Vprog.Open("download", 0, "B")
   ELSE
     Vprog.Open("fetch", n, "obj")
@@ -514,7 +614,7 @@ BEGIN
   ended := 0;
   WHILE ended < streams DO
     ok := GO.Receive(run.replies, rep);
-    IF down THEN
+    IF down & run.single THEN
       Vprog.Close;
       down := FALSE
     END;
@@ -531,13 +631,14 @@ BEGIN
           END;
           Stop(run)
         ELSE
-          msg := StoreReply(rep, single, got);
+          msg := StoreReply(rep, run.single, got);
           IF msg # "" THEN
             Stop(run)
           ELSE
             lost := lost + (Vcol.ListLen(rep.batch.objs) - got);
-            IF ~single & ~Vprog.Shown() THEN
-              Vstore.PrintLn("  batch " + Strings.IntToStr(rep.
+            IF (count > 1) & (rep.batch.part = "") & ~Vprog.Shown
+              () THEN
+              Vcol.PrintLn("  batch " + Strings.IntToStr(rep.
                 batch.num) + "/" + Strings.IntToStr(count) +
                 " fetched")
             END
@@ -550,7 +651,7 @@ BEGIN
     END
   END;
   Sync.StoreBool(run.done, TRUE);
-  IF ~single THEN
+  IF ~run.single THEN
     Vprog.Close
   END;
   Vsig.LeavePool;
@@ -564,16 +665,17 @@ BEGIN
   END
 END Execute;
 
-(* Get the wanted objects from remote into the store. *)
+(* Get the wanted objects from remote into the store, first
+   what an earlier run has left. *)
 
 PROCEDURE FetchObjects*(remote: STRING; wanted: Vcol.StrList;
   VAR status: INTEGER; VAR respBody: STRING; VAR err: GO.Error);
 
   VAR
-    valid: Vcol.StrList;
-    seen: Vcol.Map;
+    valid, rest, parts: Vcol.StrList;
+    want: Vcol.Map;
     queue: Batch;
-    i, count: INTEGER;
+    i, count, n: INTEGER;
     s: STRING;
 
 BEGIN
@@ -581,18 +683,34 @@ BEGIN
   respBody := "";
   err := NIL;
   valid := Vcol.NewList();
-  seen := Vcol.NewMap();
+  want := Vcol.NewMap();
   FOR i := 0 TO Vcol.ListLen(wanted) - 1 DO
     s := Vcol.ListGet(wanted, i);
-    IF Vvalid.IsSha(s) & ~Vcol.Has(seen, s) THEN
-      Vcol.PutSet(seen, s);
+    IF Vvalid.IsSha(s) & ~Vcol.Has(want, s) THEN
+      Vcol.PutSet(want, s);
       Vcol.ListAdd(valid, s)
     END
   END;
-  queue := Batches(valid, count);
-  IF count > 0 THEN
-    Execute(remote, queue, count, Vcol.ListLen(valid), status,
-      respBody, err)
+  Vpart.Leftovers(want);
+  parts := Vpart.Parts(want);
+  rest := Vcol.NewList();
+  FOR i := 0 TO Vcol.ListLen(valid) - 1 DO
+    s := Vcol.ListGet(valid, i);
+    IF Vcol.Has(want, s) THEN
+      Vcol.ListAdd(rest, s)
+    END
+  END;
+  queue := Batches(rest, count);
+  n := Vcol.ListLen(rest) + Vcol.ListLen(parts);
+  FOR i := Vcol.ListLen(parts) - 1 TO 0 BY -1 DO
+    queue := PartJob(Vcol.ListGet(parts, i), queue)
+  END;
+  IF n > 0 THEN
+    Execute(remote, queue, count, count + Vcol.ListLen(parts), n
+      , status, respBody, err)
+  END;
+  IF (err = NIL) & (status < 400) THEN
+    Vpart.Drop
   END
 END FetchObjects;
 

@@ -159,7 +159,7 @@ BEGIN
   END;
   IF (Token(remote) # "") & Strings.HasPrefix(remote, "http://")
     THEN
-    Vstore.PrintLn(Vcol.Cat("Warning: sending token over ",
+    Vcol.PrintLn(Vcol.Cat("Warning: sending token over ",
       "plain HTTP (use https:// or --cert on server)."))
   END
 END WarnInsecureHttp;

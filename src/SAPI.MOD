@@ -5,8 +5,8 @@ MODULE Sapi;
    are those of vcs-server.py. No answer is sent while a
    repository lock is held. *)
 
-IMPORT Files, GO, Http, Json, Sblob, Shist, Sidx, Sntfy, Sops,
-  Sreq, Srepo, Sstore, Strings, Sweb, Vcol, Vvalid;
+IMPORT Files, GO, Http, Json, Sblob, Sidx, Sntfy, Sops, Sreq,
+  Spiece, Srepo, Sstore, Strings, Sweb, Vcol, Vvalid;
 
 CONST
   (* JSON bodies: negotiation, fetch and gc *)
@@ -22,12 +22,7 @@ CONST
   CommitP = 5;
   HistoryP = 6;
   SnapshotP = 7;
-
-PROCEDURE ZipPath(repo: STRING): STRING;
-  RETURN Files.Join(Sreq.cfg.storage, repo + ".zip")
-END ZipPath;
-
-(* ---- web pages ---- *)
+  (* ---- web pages ---- *)
 
 PROCEDURE Route(x: Sreq.Request): INTEGER;
 
@@ -88,7 +83,7 @@ BEGIN
   ELSE
     t := Sreq.AdoptTemp(name);
     Sreq.SendFile(x, t, "application/zip", repo + "-snapshot.zip"
-      );
+      , FALSE);
     Sreq.DropTemp(t)
   END
 END Snapshot;
@@ -153,7 +148,7 @@ PROCEDURE ShortHead(name: STRING; VAR err: GO.Error): STRING;
 BEGIN
   head := "";
   lock := Sops.LockRead(name);
-  Sops.Acquire(ZipPath(name), a, err);
+  Sops.Acquire(Sreq.ZipPath(name), a, err);
   IF a # NIL THEN
     head := Vvalid.CutRunes(a.head, 8);
     Sops.Release(a)
@@ -232,7 +227,7 @@ PROCEDURE Info(x: Sreq.Request; repo: STRING);
     err: GO.Error;
 
 BEGIN
-  path := ZipPath(repo);
+  path := Sreq.ZipPath(repo);
   full := (Sreq.Query(x, "objects", value) # 1) OR (value # "0");
   head := "";
   names := Vcol.NewList();
@@ -281,7 +276,7 @@ BEGIN
   t := NIL;
   found := FALSE;
   lock := Sops.LockRead(repo);
-  Sops.Acquire(ZipPath(repo), a, err);
+  Sops.Acquire(Sreq.ZipPath(repo), a, err);
   IF a # NIL THEN
     found := Sidx.Has(a.z, Sidx.Prefix + sha);
     IF found THEN
@@ -301,7 +296,7 @@ BEGIN
   ELSIF ~found THEN
     Sreq.Fail(x, 404, "Object not found")
   ELSE
-    Sreq.SendFile(x, t, "application/octet-stream", "")
+    Sreq.SendFile(x, t, "application/octet-stream", "", TRUE)
   END;
   Sreq.DropTemp(t)
 END Object;
@@ -352,7 +347,7 @@ PROCEDURE ZipOrAbsent(repo: STRING): BOOLEAN;
     err, cerr: GO.Error;
 
 BEGIN
-  path := ZipPath(repo);
+  path := Sreq.ZipPath(repo);
   lock := Sops.LockRead(repo);
   res := ~Files.Exists(path);
   IF ~res & ~Files.IsDir(path) THEN
@@ -401,7 +396,7 @@ BEGIN
   job := NIL;
   fresh := NIL;
   oldHead := "";
-  path := ZipPath(repo);
+  path := Sreq.ZipPath(repo);
   Sops.Acquire(path, a, err);
   IF err = NIL THEN
     IF a # NIL THEN
@@ -646,7 +641,7 @@ BEGIN
   out := Vcol.NewList();
   serr := NIL;
   lock := Sops.LockRead(repo);
-  Sops.Acquire(ZipPath(repo), a, err);
+  Sops.Acquire(Sreq.ZipPath(repo), a, err);
   IF err = NIL THEN
     IF op = "missing" THEN
       out := Sops.Missing(a, names)
@@ -699,7 +694,7 @@ BEGIN
   END;
   lock := Sops.LockRead(repo);
   IF err = NIL THEN
-    Sops.Acquire(ZipPath(repo), a, err)
+    Sops.Acquire(Sreq.ZipPath(repo), a, err)
   END;
   IF a # NIL THEN
     FOR i := 0 TO Vcol.ListLen(names) - 1 DO
@@ -719,7 +714,7 @@ BEGIN
   IF err # NIL THEN
     Sreq.Broken(x, err)
   ELSE
-    Sreq.SendFile(x, t, "application/zip", "")
+    Sreq.SendFile(x, t, "application/zip", "", FALSE)
   END;
   Sreq.DropTemp(t)
 END Fetch;
@@ -777,8 +772,8 @@ BEGIN
   ELSIF ~Sops.LockWrite(repo, lock) THEN
     Sreq.Fail(x, 503, "Server is shutting down")
   ELSE
-    err := Sops.CollectGarbage(ZipPath(repo), keep, removed, kept
-      , head);
+    err := Sops.CollectGarbage(Sreq.ZipPath(repo), keep, removed
+      , kept, head);
     Sops.UnlockWrite(lock);
     IF err # NIL THEN
       Sreq.Broken(x, err)
@@ -805,6 +800,10 @@ BEGIN
   IF payload # NIL THEN
     IF op = "gc" THEN
       Gc(x, repo, payload)
+    ELSIF op = "pieces" THEN
+      Spiece.Pieces(x, repo, payload)
+    ELSIF op = "join" THEN
+      Spiece.Join(x, repo, payload)
     ELSE
       key := "objects";
       IF op = "since" THEN
@@ -822,6 +821,10 @@ BEGIN
   END
 END JsonRequest;
 
+PROCEDURE IsPieceOp(op: STRING): BOOLEAN;
+  RETURN (op = "pieces") OR (op = "piece") OR (op = "join")
+END IsPieceOp;
+
 (* The role a POST operation needs, "" for no operation. *)
 
 PROCEDURE PostRole(op: STRING): STRING;
@@ -831,7 +834,8 @@ PROCEDURE PostRole(op: STRING): STRING;
 
 BEGIN
   role := "";
-  IF (op = "push") OR (op = "objects") OR (op = "missing") THEN
+  IF (op = "push") OR (op = "objects") OR (op = "missing") OR
+    IsPieceOp(op) THEN
     role := "write"
   ELSIF (op = "fetch") OR (op = "since") THEN
     role := "read"
@@ -841,13 +845,36 @@ BEGIN
   RETURN role
 END PostRole;
 
+(* A POST whose body is read before it is looked at. *)
+
+PROCEDURE BodyRequest(x: Sreq.Request; repo, op: STRING);
+
+  VAR
+    body: Sreq.Temp;
+    size, limit: INTEGER;
+    pack: BOOLEAN;
+
+BEGIN
+  pack := (op = "push") OR (op = "objects");
+  limit := JsonMax;
+  IF pack THEN
+    limit := Sreq.cfg.maxBody
+  END;
+  body := Sreq.ReadBody(x, limit, size);
+  IF body # NIL THEN
+    IF pack THEN
+      Push(x, repo, body, size, op = "objects")
+    ELSE
+      JsonRequest(x, repo, op, body)
+    END;
+    Sreq.DropTemp(body)
+  END
+END BodyRequest;
+
 PROCEDURE Post(x: Sreq.Request);
 
   VAR
     repo, op, need: STRING;
-    body: Sreq.Temp;
-    size, limit: INTEGER;
-    pack: BOOLEAN;
 
 BEGIN
   repo := Sreq.Part(x, 0);
@@ -863,19 +890,11 @@ BEGIN
   ELSIF need = "" THEN
     Sreq.Fail(x, 404, "Not found")
   ELSIF Sreq.Auth(x, need) THEN
-    pack := (op = "push") OR (op = "objects");
-    limit := JsonMax;
-    IF pack THEN
-      limit := Sreq.cfg.maxBody
-    END;
-    body := Sreq.ReadBody(x, limit, size);
-    IF body # NIL THEN
-      IF pack THEN
-        Push(x, repo, body, size, op = "objects")
-      ELSE
-        JsonRequest(x, repo, op, body)
-      END;
-      Sreq.DropTemp(body)
+    IF op = "piece" THEN
+      (* it reads its body itself *)
+      Spiece.Piece(x, repo)
+    ELSE
+      BodyRequest(x, repo, op)
     END
   END
 END Post;

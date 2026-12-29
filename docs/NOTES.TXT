@@ -20,9 +20,11 @@ Process
   version was removed; its last state is commit
   e48abc74. Python remains for the tests and tools/.
 - Tests: python -m unittest discover -s tests
-  (330 tests; 3 min when the files are split
-  into 6 parallel runs, the timing tests test_prog
-  and test_sig after them). One mode: the binaries
+  (453 tests; 4 min when the files are split
+  into 6 parallel runs, the timing tests test_par,
+  test_prog, test_sig and test_term after them, one
+  by one; split test_ob7, test_down, test_big8 and
+  test_res by classes or -k). One mode: the binaries
   of bin/<platform>; VCS_BIN, VCS_SRV_BIN and
   VCS_EXP_BIN name other ones (docs/PORT.MD).
   Rebuild bin/ before the tests after a change.
@@ -225,8 +227,8 @@ Reliability rules (user request 2026-12-19)
   to POST /<repo>/objects (objects only, HEAD kept),
   the last with HEAD to /push, so a one-pack push is
   the old protocol. 404 on /objects (old server):
-  one pack. post() retries network errors and
-  502/503/504 3 times. http_read() to a file raises
+  one pack. Network errors and 502/503/504 are tried
+  again (task 160, below). http_read() to a file raises
   a ConnectionError itself when the body ends short
   of Content-Length (read1() does not, task 123).
 - Server checks pack objects by blocks
@@ -848,3 +850,68 @@ Download measured 2026-12-29 on two occasions: the link
 limited each connection (1: 1.4 MB/s, 4: 3.6 MB/s), later
 the sum (1.6 to 1.8 MB/s for 1, 4 or 8). Then 4 streams gain
 no speed, only smaller repeats after a break.
+
+Resume, server (task 161)
+-------------------------
+- Flow and locks: PORT.MD, "Uploads in pieces and Range".
+- Temporary files of pieces lie in <storage>/pieces, not in
+  the private folder: a rename must stay on one disk.
+- A join holds a Sops write lock of its stream: a stop waits
+  for its hashing, and it then answers 503.
+- A refusal of /piece (400, 507) leaves the body unread, as
+  413 does: a client still sending may see a reset. Ask
+  /pieces first.
+- tests/test_piece.py prints the peak memory of the server.
+
+Patient tries (task 160)
+------------------------
+- Vnet.Again: the one retry policy (MANUAL.md, Network
+  failures). Before, 3 tries with pauses 2 and 4 s: an outage
+  of 7 s ended a clone.
+- A /fetch answer that is cut is walked by its local headers
+  (Vpart.Salvage): the server writes stored entries with the
+  sizes in them. It depends on that; a server that wrote data
+  descriptors would only lose the salvage.
+- .myvcs/CLONE: from the start of a clone to its end. A kept
+  clone is not the current folder's to leave: after a signal
+  the checkout may still be writing.
+- tests/test_res.py, tests/prxutil.py (the failing link).
+
+Resume, client (task 162)
+-------------------------
+- Flow and files left: PORT.MD, "Big objects go on".
+- It depends on GET objects/<sha> and /fetch giving the same
+  bytes of an object. If not, the SHA-256 fails and the object
+  is asked whole.
+- A part is a copy of the tail of a fetch-*.tmp, so a cut of a
+  big object needs its size twice on the disk for a moment.
+- A server without Range sends the whole object each time: a
+  link that always cuts it ends after the patience.
+- A push sends HEAD alone when an object went by pieces, also
+  with VCS_STREAMS=1.
+- /pieces is asked for all big objects before the first piece
+  is sent; the server counts its limits at the first piece.
+  A 507 there: Vpush.ToPack takes the other pieces of the
+  object out of the queue and sends it in a pack; a join
+  after it makes the server drop pieces it took nevertheless.
+- A piece is refused before its body is read, so the client
+  may see a reset instead of the 507 (half of the refusals on
+  localhost): it tries again after 1 s. The header
+  "Expect: 100-continue" would end that; rt.ogo Http has no
+  ExpectContinueTimeout.
+- The file of a refused upload is still open for a moment, so
+  Windows cannot remove it: Upload ends with RemoveTemps.
+- After a join that lacks pieces the bar stays at 100 % while
+  they are sent again.
+- tests/test_big8.py; tests/prxutil.py forwards Range.
+
+Tests on Linux (2026-12-29)
+---------------------------
+- ru_maxrss of a child counts the memory of the Python that
+  started it (fork before exec): peakrun.py reads VmHWM.
+- A slow machine: signal "held" only after the proxy has sent
+  its bytes, not before it asked the server.
+- "vcs gc N" on the server gives new hashes: a copy that has
+  none of the kept commits refuses pull; "vcs reset --hard"
+  switches it, its old objects stay until its own gc.
+

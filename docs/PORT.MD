@@ -27,9 +27,20 @@ python -m unittest tests.test_ob7
 | Python 3   | build and tests only, stdlib              |
 | ogo        | C:\dev\ogo\bin\ogo.exe (OGO); rt.ogo      |
 |            | lies beside it                            |
-| Go         | C:\dev\toolchain\go\bin\go.exe (GO)       |
+| Go         | the one of GOROOT, see below              |
 | OSTYLE     | C:\dev\tp2c\bin\OSTYLE.EXE (OSTYLE),      |
 |            | tests only                                |
+
+The translator is Ogo Oberon-07:
+https://github.com/DosWorld/ogo
+
+`GOROOT` must be set in the environment to the folder of the
+installed Go compiler (it holds bin/go; `go env GOROOT` prints
+it), e.g. `C:\Program Files\Go` or `/usr/local/go`. A `GOROOT`
+without bin/go stops the build. Without `GOROOT` ogo takes the
+variable `GO`, which CFG.PY sets to a path of the developer's
+machine: do not rely on it. The tests of driver programs run
+only if the file `GO` names exists.
 
 Go runs offline; its caches are under build/.
 OSTYLE cannot parse foreign modules (MODULE ["..."]), so
@@ -129,7 +140,7 @@ sequenceDiagram
 ```mermaid
 flowchart TD
   R{answer of a pack} -->|2xx| N[next pack]
-  R -->|network, 502-504, after 3 tries| O{other streams?}
+  R -->|network, 502-504, tries over| O{other streams?}
   O -->|yes| Q[pack back in the queue, stream ends]
   O -->|no| F[failure: quit]
   R -->|other| F
@@ -171,10 +182,115 @@ sequenceDiagram
 | Event          | Behaviour                                |
 |----------------|------------------------------------------|
 | network,       | batch back in the queue, stream ends;    |
-| 502-504        | the last stream reports it, but tries    |
-|                | again if a batch came through meanwhile  |
+| 502-504        | the last stream reports it when its      |
+|                | patience is over                         |
+| cut answer     | Salvage: whole entries are stored, the   |
+|                | rest of the batch is asked again         |
 | other failure  | main: quit, Http.CancelNow, wait for NIL |
 | stop signal    | a watcher goroutine does the same        |
+
+## Patient tries, kept clone, salvage (task 160)
+
+```mermaid
+flowchart TD
+  T[try] --> R{transient failure?}
+  R -->|no| E[result]
+  R -->|yes| O{"others run, 3 in a row?"}
+  O -->|yes| G[stream gives way]
+  O -->|no| C{had a good answer?}
+  C -->|no, 3 tries| E
+  C -->|"pauses <= VCS_PATIENCE"| P["pause 1,2,4..30 s"]
+  C -->|over| E
+  P --> T
+```
+
+Vnet.Again is the only retry policy; a `Tries` record holds
+the state of one command or stream. Vnet counts kept progress
+(good answers, salvage); a change of the count starts the
+pauses and their sum anew.
+
+| Salvage (Vfetch) | A local header must have               |
+|------------------|----------------------------------------|
+| signature        | PK 3 4                                 |
+| flags, method    | 0, 0                                   |
+| name             | `objects/<sha>`, asked for, not stored |
+| sizes            | equal; or 0FFFFFFFFH with ZIP64 extra  |
+| data             | whole, CRC-32 and SHA-256 right        |
+
+The walk starts at byte 0 and ends at the first entry that
+differs (in a file left by an earlier run, an entry that is not
+wanted or damaged is passed over). Since task 162 the module
+is Vpart.
+
+## Big objects go on (task 162)
+
+```mermaid
+flowchart TD
+  F[FetchObjects] --> L["Leftovers: fetch-*.tmp of earlier runs"]
+  L --> PS["Parts: .myvcs/part, unwanted removed"]
+  PS --> Q["queue: part jobs, batches of the rest"]
+  Q --> S{job}
+  S -->|batch| B["POST /fetch"]
+  B -->|cut| W["Salvage: whole stored"]
+  W -->|"cut entry >= 1 MB"| PJ["part/sha, new part job"]
+  PJ --> Q
+  S -->|part| G["GET objects/sha, Range: bytes=N-"]
+  G -->|206 from N| A[append]
+  G -->|200| Z[from byte 0]
+  G -->|"416 with size N"| K
+  G -->|"416, wrong Content-Range"| R[remove part, ask whole]
+  A --> K["Keep: SHA-256, rename"]
+  Z --> K
+  K -->|damaged, first time| R
+  K -->|damaged again| E[error]
+```
+
+| File left                | When                | Next fetch   |
+|--------------------------|---------------------|--------------|
+| .myvcs/fetch-*.tmp       | cut answer not read:| Salvage,     |
+|                          | stop, kill, failure | removed      |
+| .myvcs/part/<sha>        | cut object; failure,| Range, or    |
+|                          | stop, kill          | removed      |
+
+A signal handler copies nothing. Vstore.CleanupTempObjects
+leaves fetch-*.tmp. A fetch that ends well removes both. A
+fetch with one batch has a bar of bytes; when a part makes a
+second job, it becomes the bar of objects.
+
+```mermaid
+sequenceDiagram
+  participant V as Vpush
+  participant S as server
+  V->>V: stored file over 8 MB: SHA-256, size
+  V->>S: POST pieces
+  S-->>V: stored / piece, have / other (pack)
+  par up to VCS_STREAMS jobs
+    V->>S: POST objects (packs)
+    V->>S: POST piece n (push-*.tmp)
+  end
+  V->>S: POST join (stream of the last piece)
+  S-->>V: stored / 409 missing (again, 3 rounds)
+  V->>S: POST push (HEAD only)
+```
+
+A 404 of `pieces` is asked once. Without an object over 8 MB
+the requests are those of task 145.
+
+```mermaid
+flowchart TD
+  S[clone] --> M[".myvcs/CLONE, Init, remote"]
+  M --> P[pull]
+  P -->|done| X[remove CLONE]
+  P -->|"failure or signal"| K{"HEAD seen, link lost?"}
+  K -->|yes| KEEP[folder kept]
+  K -->|no| D[remove what clone made]
+  KEEP -->|vcs pull| P
+  KEEP -->|vcs clone, same remote| Q[lock, repair, checkout]
+  Q --> P
+```
+
+A clone that goes on never removes the folder. Clone locks the
+folder it fills, not the copy it is started in.
 
 ## Working copy root and scope (task 149)
 
@@ -219,6 +335,7 @@ tables below, are of the removed Python version (e48abc74).
 | VWORK.MOD   | vcsrepo: TARGET journal, materialize, resume |
 | VNET.MOD    | vcsrepo: HTTP retries, missing/since, packs  |
 | VFETCH.MOD  | vcsrepo: fetch of pull and clone             |
+| VPART.MOD   | new: salvage, parts, Range (task 162)        |
 | VDIFF.MOD   | difflib: Myers O((N+M)D) unified diff        |
 | VMERGE.MOD  | vcsmerge: 3-way merge, conflict markers      |
 | VREBASE.MOD | vcsrebase: pull rebase, --continue, --abort  |
@@ -227,6 +344,7 @@ tables below, are of the removed Python version (e48abc74).
 | VCMD2.MOD   | vcs-cli: status, diff, commit, log, tag, fsck|
 | VCMD3.MOD   | vcs-cli: push, pull, reset, gc, clone        |
 | VPUSH.MOD   | new: upload of a push, parallel streams      |
+| VPIECE.MOD  | new: an object in pieces (task 162)          |
 | VCS.MOD     | vcs-cli: argument parser and CLI dispatch    |
 | SIDX.MOD    | vcsidx: server ZIP/ZIP64 reader and index    |
 | SBLOB.MOD   | zlib form of entries: copy, peek, unpack,    |
@@ -244,6 +362,7 @@ tables below, are of the removed Python version (e48abc74).
 | SREPO.MOD   | vcsweb: repository summaries, sizes, ZIP     |
 | SWEB.MOD    | vcsweb: the pages and the snapshot           |
 | SREQ.MOD    | vcs-server: query, auth, body, answers, temps|
+| SPIECE.MOD  | new: uploads in pieces (task 161)            |
 | SAPI.MOD    | vcs-server: routes and handlers              |
 | SOPT.MOD    | vcs-server: command line (as argparse)       |
 | VSERVER.MOD | vcs-server: start, banner, graceful stop     |
@@ -290,6 +409,9 @@ flowchart TD
   VSERVER --> SAUTH & SNTFY & SOPS & SSTORE & VSIG
   SAPI --> SREQ & SWEB & SREPO & SOPS & SSTORE & SNTFY
   SREQ --> SAUTH & SNTFY & SIDX & SPAGE & VCOL
+  SAPI & VSERVER --> SPIECE[SPIECE]
+  SPIECE --> SREQ & SOPS & SSTORE & SBLOB & SIDX
+  SPIECE --> VVALID & VCOL
 ```
 
 ## Server modules: differences from Python
@@ -559,6 +681,50 @@ sequenceDiagram
   H->>Q: DropTemp
 ```
 
+### Uploads in pieces and Range (task 161)
+
+Protocol: MANUAL.md, "Resume of Big Transfers".
+
+```mermaid
+sequenceDiagram
+  participant C as client
+  participant P as Spiece
+  participant O as Sops
+  C->>P: POST pieces
+  P-->>C: stored, or have[]
+  C->>P: POST piece n
+  P->>P: body into pieces/*.tmp, sync
+  P->>O: stream lock, rename to stream-size/n
+  C->>P: POST join
+  P->>O: stream lock
+  P->>P: join to pieces/*.tmp, SHA-256, Sblob.Check
+  P->>O: LockWrite repo, Sstore.Append (AddFile)
+  P->>P: remove the stream
+```
+
+| Entity  | Fields                              |
+|---------|-------------------------------------|
+| stream  | folder pieces/<repo>/<stream>-<size>|
+| piece   | file <n>, renamed in when synced    |
+| lock    | a Sops lock, key = stream folder    |
+| mu      | making and removing of folders      |
+
+| Case                  | Result                        |
+|-----------------------|-------------------------------|
+| two joins             | the second finds it stored    |
+| piece during a join   | waits; stored: nothing kept   |
+| sweep during a join   | waits, then looks again       |
+| stop during a join    | waited for; append gets 503   |
+| stop during a piece   | CloseTemps removes the file   |
+| kill                  | *.tmp removed at the start,   |
+|                       | pieces and archive stay whole |
+
+Lock order: stream, then repository or mu. The stream lock is
+a Sops write lock, so DrainWrites waits for it.
+
+A Range is served from the temporary copy of the object, made
+again for each request (Sreq.SendFile, ranged).
+
 ### Start: one server per storage
 
 ```mermaid
@@ -573,6 +739,7 @@ flowchart TD
   O --> N["TempDir vcs-srv-*, set TMP TEMP TMPDIR"]
   N --> R["write server.run (tmp, rename)"]
   R --> C["remove *.tmp, recover journals"]
+  C --> S["Spiece.Start: pieces/*.tmp, old streams"]
 ```
 
 The lock is held until the process ends; the file stays.

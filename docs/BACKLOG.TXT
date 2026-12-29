@@ -27,6 +27,3 @@ do not apply here. Binaries are delivered in bin/ only.
 147. Run the tests on macOS (no machine here), and the driver
      tests on Linux (test_ob7, test_obs, test_sops, test_sweb:
      they need ogo and go there).
-155. Rest of the code review (REVIEW.MD): simplify, step 6 of
-     the plan: duplicates, dead code, needless layers;
-     behaviour stays. A list to the owner first.

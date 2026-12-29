@@ -7,8 +7,8 @@ MODULE Vserver;
    <storage>/server.run. *)
 
 IMPORT Files, GO, Http, Net, Os, Sapi, Sauth, Sblob, Sconv,
-  Signal, Sntfy, Sops, Sopt, Sreq, Sstore, Strings, Sync, Term,
-  Time, Vcol, Vsig, Vvalid;
+  Signal, Sntfy, Sops, Sopt, Spiece, Sreq, Sstore, Strings, Sync
+  , Term, Time, Vcol, Vsig, Vvalid;
 
 CONST
   HeaderTimeoutMs = 30000;
@@ -42,18 +42,7 @@ VAR
   private, record: STRING;
   (* of KeepPrivate *)
   keepErr: GO.Error;
-
-PROCEDURE PrintLn(s: STRING);
-
-  VAR
-    line: STRING;
-
-BEGIN
-  line := s + 0AX;
-  Os.WriteStdout(line)
-END PrintLn;
-
-(* The record stays if the folder does: the next start tries
+  (* The record stays if the folder does: the next start tries
    again. Windows cannot remove files still open. *)
 
 PROCEDURE DropPrivate;
@@ -106,13 +95,13 @@ PROCEDURE Stop(why: STRING);
 
 BEGIN
   IF Sync.SwapBool(stopping, TRUE) THEN
-    PrintLn("Still stopping: " + Strings.IntToStr(Sops.
+    Vcol.PrintLn("Still stopping: " + Strings.IntToStr(Sops.
       ActiveWrites()) + " push/gc write(s) in progress...")
   ELSE
     nl := "";
     nl := nl + 0AX;
-    PrintLn(nl + why + ": shutting down server gracefully " +
-      "(waiting for active file writes)...");
+    Vcol.PrintLn(nl + why + ": shutting down server gracefully "
+      + "(waiting for active file writes)...");
     GO.Send(events, StopAsked)
   END
 END Stop;
@@ -429,8 +418,8 @@ BEGIN
   CleanStaleTemps(storage);
   fixed := Sstore.RecoverAll(storage, err);
   FOR i := 0 TO Vcol.ListLen(fixed) - 1 DO
-    PrintLn("Recovered interrupted write: " + Files.Base(Vcol.
-      ListGet(fixed, i)))
+    Vcol.PrintLn("Recovered interrupted write: " + Files.Base(
+      Vcol.ListGet(fixed, i)))
   END;
   Check(err)
 END OpenStorage;
@@ -507,35 +496,35 @@ PROCEDURE Banner(o: Sopt.Options; c: Sreq.Config; ip: STRING; esc
 
 BEGIN
   url := c.scheme + "://" + ip + ":" + Strings.IntToStr(o.port);
-  PrintLn("Multi-repo ZIP server is running:");
-  PrintLn("  Web UI (Repos):  " + url + "/");
-  PrintLn("  Web UI (Manual): " + url + "/manual");
-  PrintLn("  Local URL:       " + c.scheme + "://127.0.0.1:" +
-    Strings.IntToStr(o.port));
-  PrintLn("Storage directory: " + c.storage);
+  Vcol.PrintLn("Multi-repo ZIP server is running:");
+  Vcol.PrintLn("  Web UI (Repos):  " + url + "/");
+  Vcol.PrintLn("  Web UI (Manual): " + url + "/manual");
+  Vcol.PrintLn("  Local URL:       " + c.scheme +
+    "://127.0.0.1:" + Strings.IntToStr(o.port));
+  Vcol.PrintLn("Storage directory: " + c.storage);
   IF ~Sauth.OpenMode(c.users) THEN
-    PrintLn("API Authentication: ENABLED (Bearer token required)"
-      );
+    Vcol.PrintLn(
+      "API Authentication: ENABLED (Bearer token required)");
     IF o.hasUsers THEN
-      PrintLn("Users file: " + Files.Clean(o.users))
+      Vcol.PrintLn("Users file: " + Files.Clean(o.users))
     END;
     access := "PROTECTED (login: user name + token)";
     IF c.publicUi THEN
       access := "PUBLIC (--public-ui)"
     END;
-    PrintLn("Web UI: " + access)
+    Vcol.PrintLn("Web UI: " + access)
   END;
   IF o.hasNotify THEN
-    PrintLn("Notifications: ntfy " + Sntfy.Status(c.notify))
+    Vcol.PrintLn("Notifications: ntfy " + Sntfy.Status(c.notify))
   END;
   IF o.cert # "" THEN
-    PrintLn("TLS: ENABLED (" + o.cert + ")")
+    Vcol.PrintLn("TLS: ENABLED (" + o.cert + ")")
   END;
   hint := "";
   IF esc THEN
     hint := " or Esc"
   END;
-  PrintLn("Press Ctrl+C" + hint + " to stop.")
+  Vcol.PrintLn("Press Ctrl+C" + hint + " to stop.")
 END Banner;
 
 (* VCS_BODY_SILENCE, 1 to 3600 seconds, else the default: a
@@ -570,6 +559,7 @@ BEGIN
   ip := LocalIp();
   c.hostDefault := ip + ":" + Strings.IntToStr(o.port);
   Sreq.Configure(c);
+  Spiece.Start;
   NoHttp2;
   server := Http.NewServer(Address(o));
   Http.SetHandler(server, Sapi.Handle);
@@ -607,7 +597,7 @@ BEGIN
   DropPrivate;
   CleanStaleTemps(c.storage);
   Term.StopEsc;
-  PrintLn("Server stopped cleanly.")
+  Vcol.PrintLn("Server stopped cleanly.")
 END Run;
 
 PROCEDURE Main;
@@ -622,8 +612,8 @@ BEGIN
   IF o.genToken THEN
     Sauth.GenToken(token, digest, err);
     Check(err);
-    PrintLn("token:        " + token);
-    PrintLn("token_sha256: " + digest)
+    Vcol.PrintLn("token:        " + token);
+    Vcol.PrintLn("token_sha256: " + digest)
   ELSIF o.convert THEN
     Convert(o)
   ELSE

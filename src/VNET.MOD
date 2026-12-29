@@ -7,7 +7,12 @@ IMPORT Files, GO, Http, Json, Os, Strings, Sync, Time, Vcfg, Vcol
   , Vpack, Vprog, Vstore, Vvalid;
 
 CONST
+  (* tries without patience: before the first good answer, and
+     of a stream while others run *)
   Retries* = 3;
+  MaxPauseS = 30;
+  DefaultPatienceS = 300;
+  MaxPatienceS = 3600;
   AskBatch* = 100000;
   (* a status: the answer came, its file was not written *)
   DiskError* = -1;
@@ -31,6 +36,24 @@ TYPE
     head, tail, cur: PackNode;
     curIdx, len*: INTEGER
   END;
+  (* the tries of the requests of one stream or command; over:
+     given up for good, not only for the streams that run
+     besides *)
+  Tries* = POINTER TO TriesDesc;
+  TriesDesc = RECORD
+    quit: Sync.AtomicBool;
+    alive: Sync.AtomicInt;
+    (* failed tries in a row; pauses and their seconds since
+       kept progress; the count of progress seen *)
+    fails, step, spent, seen: INTEGER;
+    over*: BOOLEAN
+  END;
+
+VAR
+  (* the server has given a good answer *)
+  connected: Sync.AtomicBool;
+  (* counts what need not be sent again *)
+  kept: Sync.AtomicInt;
   (* The number in the environment variable name; FALSE if it
    is unset or no number. *)
 
@@ -65,6 +88,22 @@ BEGIN
   END;
   RETURN n
 END Streams;
+
+(* The most seconds of pauses without progress:
+   VCS_PATIENCE, 0..3600. *)
+
+PROCEDURE Patience(): INTEGER;
+
+  VAR
+    n: INTEGER;
+
+BEGIN
+  IF ~EnvInt("VCS_PATIENCE", n) OR (n < 0) OR (n > MaxPatienceS)
+    THEN
+    n := DefaultPatienceS
+  END;
+  RETURN n
+END Patience;
 
 (* VCS_PACK_MB if set, else a share of total for each
    stream, from 1 to 8 MB. *)
@@ -109,7 +148,7 @@ BEGIN
   RETURN req
 END MakeRequest;
 
-PROCEDURE ReadRespBody(resp: Http.Response; VAR err: GO.Error):
+PROCEDURE ReadRespBody*(resp: Http.Response; VAR err: GO.Error):
   STRING;
 
   VAR
@@ -173,6 +212,18 @@ BEGIN
   cerr := Http.Close(resp)
 END StreamRespFile;
 
+(* Something arrived that need not be sent again. *)
+
+PROCEDURE Keep;
+
+  VAR
+    n: INTEGER;
+
+BEGIN
+  Sync.StoreBool(connected, TRUE);
+  n := Sync.AddInt(kept, 1)
+END Keep;
+
 PROCEDURE HttpRead*(req: Http.Request; timeoutMs: INTEGER;
   outFile: Files.File; VAR status: INTEGER; VAR body: STRING;
   VAR err: GO.Error);
@@ -194,6 +245,9 @@ BEGIN
       END
     ELSE
       body := ReadRespBody(resp, err)
+    END;
+    IF (err = NIL) & (status >= 200) & (status < 400) THEN
+      Keep
     END
   END
 END HttpRead;
@@ -225,15 +279,19 @@ BEGIN
   RETURN s
 END NetworkReason;
 
-(* The pause before the try after attempt. *)
+(* quit may be NIL: nothing to quit. *)
 
-PROCEDURE RetryMs(attempt: INTEGER): INTEGER;
-  RETURN LSL(1, attempt) * 1000
-END RetryMs;
+PROCEDURE Quit(quit: Sync.AtomicBool): BOOLEAN;
+  RETURN (quit # NIL) & Sync.LoadBool(quit)
+END Quit;
 
-PROCEDURE RetryNote(attempt, status: INTEGER; err: GO.Error);
+(* Say why and when, then wait; quit ends the wait. *)
+
+PROCEDURE Pause(sec, status: INTEGER; err: GO.Error; quit: Sync.
+  AtomicBool);
 
   VAR
+    waited: INTEGER;
     msg: STRING;
 
 BEGIN
@@ -243,112 +301,157 @@ BEGIN
     msg := "HTTP " + Strings.IntToStr(status)
   END;
   Vprog.Clear();
-  Vstore.PrintLn("Network error (" + msg + "); retry " + Strings.
-    IntToStr(attempt) + "/" + Strings.IntToStr(Retries - 1) +
-    "...")
-END RetryNote;
-
-(* quit may be NIL: nothing to quit. *)
-
-PROCEDURE Quit(quit: Sync.AtomicBool): BOOLEAN;
-  RETURN (quit # NIL) & Sync.LoadBool(quit)
-END Quit;
-
-(* Say why, then wait for the next try; quit ends the
-   wait. *)
-
-PROCEDURE Pause(attempt, status: INTEGER; err: GO.Error; quit:
-  Sync.AtomicBool);
-
-  VAR
-    waited: INTEGER;
-
-BEGIN
-  RetryNote(attempt, status, err);
+  Vcol.PrintLn("Network error (" + msg + "); next try in " +
+    Strings.IntToStr(sec) + " s");
   waited := 0;
-  WHILE (waited < RetryMs(attempt)) & ~Quit(quit) DO
+  WHILE (waited < sec * 1000) & ~Quit(quit) DO
     Time.Sleep(50);
     waited := waited + 50
   END
 END Pause;
+
+(* quit (or NIL) ends the tries; alive (or NIL) counts the
+   streams running, this one included. *)
+
+PROCEDURE NewTries*(quit: Sync.AtomicBool; alive: Sync.AtomicInt)
+  : Tries;
+
+  VAR
+    t: Tries;
+
+BEGIN
+  NEW(t);
+  t.quit := quit;
+  t.alive := alive;
+  t.fails := 0;
+  t.step := 0;
+  t.spent := 0;
+  t.seen := Sync.LoadInt(kept);
+  t.over := FALSE;
+  RETURN t
+END NewTries;
+
+(* For the next request: the pauses made since the last kept
+   progress stay. *)
+
+PROCEDURE Renew*(t: Tries);
+BEGIN
+  t.fails := 0;
+  t.over := FALSE
+END Renew;
+
+(* A part of a failed answer was kept: the request is not
+   failing in a row. *)
+
+PROCEDURE Gained*(t: Tries);
+BEGIN
+  Keep;
+  t.fails := 0
+END Gained;
+
+(* The retry policy: after a try, pause and give TRUE if the
+   request is to be tried again. Pauses of 1, 2, 4, 8, 16, 30,
+   30... s since the last kept progress add up to at most the
+   patience; before the first good answer of the server, and
+   for a stream while others run, Retries tries. *)
+
+PROCEDURE Again*(t: Tries; status: INTEGER; err: GO.Error):
+  BOOLEAN;
+
+  VAR
+    sec, n: INTEGER;
+    res, ok: BOOLEAN;
+
+BEGIN
+  res := FALSE;
+  IF IsTransient(status, err) & ~Quit(t.quit) THEN
+    n := Sync.LoadInt(kept);
+    IF n # t.seen THEN
+      t.seen := n;
+      t.step := 0;
+      t.spent := 0
+    END;
+    INC(t.fails);
+    INC(t.step);
+    IF (t.alive = NIL) OR (Sync.LoadInt(t.alive) <= 1) OR (t.
+      fails < Retries) THEN
+      sec := MaxPauseS;
+      IF t.step <= 5 THEN
+        sec := LSL(1, t.step - 1)
+      END;
+      IF Sync.LoadBool(connected) THEN
+        ok := t.spent + sec <= Patience()
+      ELSE
+        ok := t.fails < Retries
+      END;
+      IF ok THEN
+        t.spent := t.spent + sec;
+        Pause(sec, status, err, t.quit);
+        res := ~Quit(t.quit)
+      ELSE
+        t.over := TRUE
+      END
+    END
+  END;
+  RETURN res
+END Again;
 
 PROCEDURE Get*(url: STRING; timeoutMs: INTEGER; outFile: Files.
   File; VAR status: INTEGER; VAR body: STRING; VAR err: GO.Error)
   ;
 
   VAR
-    attempt: INTEGER;
     req: Http.Request;
-    done: BOOLEAN;
+    t: Tries;
 
 BEGIN
   IF timeoutMs <= 0 THEN
     timeoutMs := 60000
   END;
-  attempt := 1;
-  done := FALSE;
-  WHILE ~done DO
+  t := NewTries(NIL, NIL);
+  REPEAT
     status := 0;
     body := "";
     err := NIL;
     req := MakeRequest("GET", url, "", err);
     IF err = NIL THEN
       HttpRead(req, timeoutMs, outFile, status, body, err)
-    END;
-    IF (attempt >= Retries) OR ~IsTransient(status, err) THEN
-      done := TRUE
-    ELSE
-      Pause(attempt, status, err, NIL);
-      INC(attempt)
     END
-  END
+  UNTIL ~Again(t, status, err)
 END Get;
 
-(* POST data with up to Retries tries. When quit is set, no
-   new try starts and the wait between tries ends; status is
-   then 0 if nothing was sent. cancel breaks a running try.
-   quit and cancel may be NIL. *)
+(* One try of a POST of data; cancel (or NIL) breaks it. *)
 
-PROCEDURE PostTo*(url, data, ctype: STRING; outFile: Files.File;
-  quit: Sync.AtomicBool; cancel: Http.Cancel; VAR status: INTEGER
-  ; VAR body: STRING; VAR err: GO.Error);
+PROCEDURE PostOnce*(url, data, ctype: STRING; outFile: Files.File
+  ; cancel: Http.Cancel; VAR status: INTEGER; VAR body: STRING;
+  VAR err: GO.Error);
 
   VAR
-    attempt: INTEGER;
     req: Http.Request;
-    done: BOOLEAN;
 
 BEGIN
   status := 0;
   body := "";
   err := NIL;
-  attempt := 1;
-  done := Quit(quit);
-  WHILE ~done DO
-    status := 0;
-    body := "";
-    err := NIL;
-    req := MakeRequest("POST", url, data, err);
-    IF err = NIL THEN
-      Http.SetHeader(req, "Content-Type", ctype);
-      Http.SetCancel(req, cancel);
-      HttpRead(req, 300000, outFile, status, body, err)
-    END;
-    IF (attempt >= Retries) OR ~IsTransient(status, err) OR Quit(
-      quit) THEN
-      done := TRUE
-    ELSE
-      Pause(attempt, status, err, quit);
-      INC(attempt);
-      done := Quit(quit)
-    END
+  req := MakeRequest("POST", url, data, err);
+  IF err = NIL THEN
+    Http.SetHeader(req, "Content-Type", ctype);
+    Http.SetCancel(req, cancel);
+    HttpRead(req, 300000, outFile, status, body, err)
   END
-END PostTo;
+END PostOnce;
 
 PROCEDURE Post*(url, data, ctype: STRING; outFile: Files.File;
   VAR status: INTEGER; VAR body: STRING; VAR err: GO.Error);
+
+  VAR
+    t: Tries;
+
 BEGIN
-  PostTo(url, data, ctype, outFile, NIL, NIL, status, body, err)
+  t := NewTries(NIL, NIL);
+  REPEAT
+    PostOnce(url, data, ctype, outFile, NIL, status, body, err)
+  UNTIL ~Again(t, status, err)
 END Post;
 
 (* The wait for the answer starts with the upload, not after
@@ -396,37 +499,30 @@ BEGIN
   END
 END SendFile;
 
-(* POST a file with the retries of Post. slot names the part
-   of the bar this upload draws. When quit is set, no new try
+(* POST a file with the tries of t. slot names the part of the
+   bar this upload draws. When t's quit is set, no new try
    starts and the wait between tries ends; status is then 0 if
    nothing was sent. cancel breaks a running try. *)
 
 PROCEDURE PostFile*(url, filePath, ctype: STRING; slot: INTEGER;
-  quit: Sync.AtomicBool; cancel: Http.Cancel; VAR status: INTEGER
-  ; VAR body: STRING; VAR err: GO.Error);
+  t: Tries; cancel: Http.Cancel; VAR status: INTEGER; VAR body:
+  STRING; VAR err: GO.Error);
 
   VAR
-    attempt: INTEGER;
-    done: BOOLEAN;
+    again: BOOLEAN;
 
 BEGIN
   status := 0;
   body := "";
   err := NIL;
-  attempt := 1;
-  done := Quit(quit);
-  WHILE ~done DO
+  again := ~Quit(t.quit);
+  WHILE again DO
     SendFile(url, filePath, ctype, slot, cancel, status, body,
       err);
-    IF (attempt >= Retries) OR ~IsTransient(status, err) OR Quit(
-      quit) THEN
-      done := TRUE
-    ELSE
-      Vprog.ResetSlot(slot);
-      Pause(attempt, status, err, quit);
-      INC(attempt);
-      done := Quit(quit)
-    END
+    IF IsTransient(status, err) THEN
+      Vprog.ResetSlot(slot)
+    END;
+    again := Again(t, status, err)
   END
 END PostFile;
 
@@ -841,4 +937,7 @@ BEGIN
   END
 END ToPull;
 
+BEGIN
+  connected := Sync.NewAtomicBool(FALSE);
+  kept := Sync.NewAtomicInt(0)
 END Vnet.

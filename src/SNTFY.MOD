@@ -160,7 +160,7 @@ END ParseSettings;
    found. If not (rewritten history), the walk ends at the
    first commit of the history of oldHead. *)
 
-PROCEDURE NewCommits*(ctx: Shist.GetterCtx; get: Shist.Getter;
+PROCEDURE NewCommits(ctx: Shist.GetterCtx; get: Shist.Getter;
   newHead, oldHead: STRING; VAR total: INTEGER; VAR reached:
   BOOLEAN): Shist.CommitList;
 
@@ -305,7 +305,7 @@ END Body;
 (* An array of ntfy bodies, one per topic. commits: newest
    first; user "" (open server): the author of the head. *)
 
-PROCEDURE BuildMessages*(cfg: Config; repo, user, head: STRING;
+PROCEDURE BuildMessages(cfg: Config; repo, user, head: STRING;
   commits: Shist.CommitList; total: INTEGER; forced: BOOLEAN):
   Json.Node;
 
@@ -508,7 +508,7 @@ END Refresh;
 
 (* The current settings, or NIL when off. *)
 
-PROCEDURE Settings*(n: Notifier): Config;
+PROCEDURE Settings(n: Notifier): Config;
 
   VAR
     c: Config;
