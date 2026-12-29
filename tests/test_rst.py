@@ -13,6 +13,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from srvutil import ROOT, free_port, start_server  # noqa: E402
+from clicmd import client  # noqa: E402
 
 
 class ResetHard(unittest.TestCase):
@@ -29,7 +30,7 @@ class ResetHard(unittest.TestCase):
 
     def vcs(self, who: str, *args, code: int = 0) -> str:
         r = subprocess.run(
-            [sys.executable, str(ROOT / "vcs-cli.py"), *args],
+            [*client(), *args],
             cwd=self.d / who, capture_output=True, text=True,
             env=dict(os.environ, VCS_USER=who))
         out = r.stdout + r.stderr

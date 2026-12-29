@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tests"))
 
 from srvutil import start_server  # noqa: E402
+from clicmd import client  # noqa: E402
 
 
 class PullAfterGc(unittest.TestCase):
@@ -33,7 +34,7 @@ class PullAfterGc(unittest.TestCase):
 
     def vcs(self, who, *args, code=0):
         r = subprocess.run(
-            [sys.executable, str(ROOT / "vcs-cli.py"), *args],
+            [*client(), *args],
             cwd=self.d / who if args[0] != "clone" else self.d,
             capture_output=True, text=True,
             env=dict(os.environ, VCS_USER=who))

@@ -1,11 +1,10 @@
 """
-Client errors without a traceback (tasks 112, 113): a
-silent or closing server is a network error (retried
-by post), disk and access errors print one line,
-clone onto a file is refused. Also push with nothing
-new (115), GET retries (116), a damaged REBASE (117),
-an odd 'repos' answer (118), a cut body copied to a
-file (123).
+Client errors without a trap (tasks 112, 113): a closing
+server or a cut answer is a network error (retried),
+disk and access errors print one line, clone onto a file
+is refused. Also push with nothing new (115), GET
+retries (116), a damaged REBASE (117), an odd 'repos'
+answer (118).
 Run: python -m unittest discover -s tests
 """
 import os
@@ -15,19 +14,12 @@ import sys
 import tempfile
 import threading
 import unittest
-import urllib.error
-import urllib.request
-from http.server import BaseHTTPRequestHandler, HTTPServer
-from unittest import mock
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import vcsprog  # noqa: E402
-import vcsrepo  # noqa: E402
-sys.path.insert(0, str(ROOT / "tests"))
-from srvutil import start_server  # noqa: E402
+from srvutil import start_proxy, start_server  # noqa: E402
+from clicmd import client  # noqa: E402
 
 
 def server(answer):
@@ -47,92 +39,34 @@ def server(answer):
     return srv.getsockname()[1]
 
 
-def get(port: int, timeout: float):
-    req = vcsrepo.make_request(f"http://127.0.0.1:{port}/r/info")
-    return vcsrepo.http_read(req, timeout)
-
-
+RETRIES = 3  # Vnet.Retries
 CUT = (b"HTTP/1.0 200 OK\r\n"
        b"Content-Length: 100\r\n\r\nabc")
 
 
-def cut_fetch(base: str, cuts: int):
-    """Proxy of the server at base that sends only half
-    of the first cuts /fetch answers; return (proxy,
-    list of /fetch requests seen)."""
-    seen = []
-
-    class Proxy(BaseHTTPRequestHandler):
-        def do_GET(self, data=None):
-            req = urllib.request.Request(base + self.path, data)
-            with urllib.request.urlopen(req) as r:
-                body = r.read()
-            self.send_response(200)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            if self.path.endswith("/fetch"):
-                seen.append(self.path)
-                if len(seen) <= cuts:
-                    body = body[:len(body) // 2]
-            self.wfile.write(body)
-
-        def do_POST(self):
-            n = int(self.headers["Content-Length"])
-            self.do_GET(self.rfile.read(n))
-
-        def log_message(self, *args):
-            pass
-
-    proxy = HTTPServer(("127.0.0.1", 0), Proxy)
-    threading.Thread(target=proxy.serve_forever,
-                     daemon=True).start()
-    return proxy, seen
-
-
-# vcs-cli without the retry delays
-NO_WAIT = ("import runpy, sys, time; time.sleep = lambda s: 0; "
-           "sys.path.insert(0, sys.argv[1]); "
-           "sys.argv = sys.argv[2:]; "
-           "runpy.run_path(sys.argv[0], run_name='__main__')")
-
-
 def vcs(cwd, *args):
     return subprocess.run(
-        [sys.executable, str(ROOT / "vcs-cli.py"), *args],
+        [*client(), *args],
         cwd=cwd, capture_output=True, text=True, timeout=60,
         env=dict(os.environ, VCS_USER="t"))
 
 
 class Network(unittest.TestCase):
-    def test_silent_server(self):
-        port = server(lambda c: None)
-        with self.assertRaises(urllib.error.URLError) as cm:
-            get(port, 0.5)
-        self.assertIn("timed out", str(cm.exception.reason))
-        self.assertTrue(vcsrepo._transient(cm.exception))
+    def fails(self, port: int):
+        with tempfile.TemporaryDirectory() as d:
+            r = vcs(d, "repos", f"http://127.0.0.1:{port}")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("Network error", r.stdout)
+        self.assertEqual(r.stdout.count("retry "), 2, r.stdout)
 
     def test_closed_without_answer(self):
         def close(c):
             c.recv(65536)
             c.close()
-        with self.assertRaises(urllib.error.URLError):
-            get(server(close), 5)
+        self.fails(server(close))
 
     def test_cut_answer(self):
-        with self.assertRaises(urllib.error.URLError):
-            get(answers(CUT), 5)
-
-    def test_cut_answer_to_file(self):
-        req = vcsrepo.make_request(
-            f"http://127.0.0.1:{answers(CUT)}/r/fetch")
-        with tempfile.TemporaryFile() as f, \
-                vcsprog.Progress("d", unit="B") as bar:
-            with self.assertRaises(urllib.error.URLError) as cm:
-                vcsrepo.http_read(req, 5, f)
-            self.assertEqual(bar.done, 0)  # a retry counts anew
-        self.assertTrue(vcsrepo._transient(cm.exception))
-        self.assertIn("97 more expected",
-                      str(cm.exception.reason))
+        self.fails(answers(CUT))
 
 
 class CutFetch(unittest.TestCase):
@@ -165,19 +99,23 @@ class CutFetch(unittest.TestCase):
         return (self.dst / ".myvcs" / "HEAD").read_text()
 
     def pull(self, cuts):
-        proxy, seen = cut_fetch(self.base, cuts)
-        self.addCleanup(proxy.server_close)
-        self.addCleanup(proxy.shutdown)
-        vcs(self.dst, "remote",
-            f"http://127.0.0.1:{proxy.server_port}/r")
-        r = subprocess.run(
-            [sys.executable, "-c", NO_WAIT, str(ROOT),
-             str(ROOT / "vcs-cli.py"), "pull"],
-            cwd=self.dst, capture_output=True, text=True,
-            timeout=60, env=dict(os.environ, VCS_USER="t"))
-        self.assertNotIn("Traceback", r.stdout + r.stderr)
+        """Pull; the first cuts /fetch answers end at half
+        of their length."""
+        fetches = []
+
+        def cut(path, status, body):
+            if not path.endswith("/fetch"):
+                return status, body, None
+            fetches.append(path)
+            if len(fetches) > cuts:
+                return status, body, None
+            return status, body[:len(body) // 2], len(body)
+        url, _ = start_proxy(self, self.base, cut)
+        vcs(self.dst, "remote", f"{url}/r")
+        r = vcs(self.dst, "pull")
+        self.assertNotIn("goroutine", r.stdout + r.stderr)
         self.assertNotIn("invalid archive", r.stdout)
-        return r, len(seen)
+        return r, len(fetches)
 
     def test_first_answer_cut(self):
         r, fetches = self.pull(1)
@@ -192,8 +130,8 @@ class CutFetch(unittest.TestCase):
         before = sorted(objects.rglob("*"))
         r, fetches = self.pull(99)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertEqual(fetches, vcsrepo.RETRIES)
-        self.assertIn("answer cut short after", r.stdout)
+        self.assertEqual(fetches, RETRIES)
+        self.assertIn("Network error", r.stdout)
         self.assertEqual(self.head(), self.old)
         self.assertEqual((self.dst / "a").read_text(), "one")
         self.assertEqual(sorted(objects.rglob("*")), before)
@@ -253,10 +191,10 @@ class Small(unittest.TestCase):
     def test_get_retried(self):
         port = answers(http("503 Busy", b"x"),
                        http("200 OK", b'{"head": ""}'))
-        with mock.patch.object(vcsrepo.time, "sleep"):
-            self.assertEqual(vcsrepo.get(vcsrepo.make_request(
-                f"http://127.0.0.1:{port}/r/info"), 5),
-                b'{"head": ""}')
+        # the second answer is read after a retry
+        r = vcs(self.d, "repos", f"http://127.0.0.1:{port}")
+        self.assertIn("retry 1/2", r.stdout)
+        self.assertEqual(r.stdout.count("retry "), 1, r.stdout)
 
     def test_repos_odd_answer(self):
         for body in (b"[1]", b'{"repos": [{"name": 1}]}',

@@ -10,22 +10,8 @@ workflow are described in MANUAL.md.
 
 | Path | Purpose |
 | :--- | :--- |
-| `vcs-server.py` | Server entry point |
-| `vcsstore.py` | Repository archive storage |
-| `vcsauth.py` | Users file and roles |
-| `vcsntfy.py` | Push notifications (ntfy) |
-| `vcsvalid.py` | Push integrity checks |
-| `vcsops.py` | Locks, archive cache, push checks |
-| `vcsidx.py` | Compact object index (cache) |
-| `vcshidx.py` | File history index cache |
-| `vcspack.py` | Objects to send (negotiation) |
-| `vcsweb.py` | Web UI pages |
-| `vcshist.py` | History and diffs (web UI) |
-| `vcs_export.py` | Export a commit (offline) |
-| `vcsprog.py` | Progress bar (client, export) |
-| `vcssig.py` | Ctrl+C, signals, Esc key |
-| `vcsstart.py` | Ctrl+C while a tool starts |
-| `vcsmd.py` | Markdown renderer (web UI) |
+| `vcs-server[.exe]` | The server (one binary) |
+| `vcs-export[.exe]` | Export a commit (offline) |
 | `MANUAL.md` | Shown at `/manual` |
 | `users.json` | Users file (any name, `-u`) |
 | `notify.json` | Notification settings |
@@ -35,18 +21,20 @@ workflow are described in MANUAL.md.
 | | interrupted push |
 | `<storage>/<repo>.zip.idx` | File history index |
 | | (a cache: may be deleted) |
+| `<storage>/server.lock` | One server per storage |
+| `<storage>/server.run` | Names its temporary folder |
 
-All `*.py` files must be copied together when the
-server is installed or upgraded.
-Python 3.9 or newer is needed (standard library
-only); the tests run on 3.9.6 and 3.14.
+The binaries are built in `bin/<target>/` (`linux64`,
+`macos64`, `win64`; all x86-64) and need nothing else
+installed. Installation: MANUAL.md, section 2. Put
+`MANUAL.md` beside `vcs-server` or pass `--manual`.
 
 ---
 
 ## 2. Starting the Server
 
 ```
-python3 -u vcs-server.py -p 42000 \
+/opt/vcs/vcs-server -p 42000 \
     -s /srv/vcs/storage -u /srv/vcs/users.json \
     --cert cert.pem --key key.pem
 ```
@@ -56,16 +44,13 @@ python3 -u vcs-server.py -p 42000 \
   notifications* below).
 * `--cert`/`--key` turn on HTTPS. Without TLS the
   tokens travel in plain text: use plain HTTP only
-  on a trusted LAN.
+  on a trusted LAN. Failed TLS handshakes are
+  written to the log.
 * `--max-conn N` (default 64) caps connections
   served at once: more get 503 (over TLS they are
-  closed). An idle connection is dropped after
-  300 s.
+  closed). A request is limited to 6 hours.
 * `--max-unpacked MB` (default 16384) caps the data
   the objects of one push unpack to (413 if more).
-* `python3 -u` makes log lines (for example "users
-  file not reloaded") appear at once when the output
-  goes to a service log.
 * At start the server removes stale `*.tmp` files and
   rolls back pushes interrupted by a crash (it prints
   "Recovered interrupted write: <repo>.zip").
@@ -79,10 +64,29 @@ python3 -u vcs-server.py -p 42000 \
   says "Press Ctrl+C or Esc"); not under systemd,
   with input redirected, or in the background.
 * SIGHUP is ignored when the server runs under
-  `nohup`. On Windows `taskkill /F` (and SIGTERM
-  sent by Python os.kill) ends the process at once,
-  with no graceful stop; a push cut off this way is
-  rolled back at the next start.
+  `nohup`. On Windows `taskkill /F` ends the process
+  at once, with no graceful stop; a push cut off
+  this way is rolled back at the next start.
+
+One server per storage: it holds
+`<storage>/server.lock` while it runs, and a second
+start on that folder ends with "storage ... is in use
+by another vcs-server" before it touches anything.
+The file stays; do not delete it while a server runs.
+
+### Temporary files
+
+Request bodies and other temporary files are kept in
+a `vcs-srv-*` folder in the system temporary folder,
+named in `<storage>/server.run`; it is removed at the
+stop, or by the next start after a kill.
+
+On Linux that folder is `$TMPDIR`, else `/tmp`, which
+is often a `tmpfs` in memory: a large push then fails
+with "No space left on device". Set
+`Environment=TMPDIR=/var/tmp` in the unit. A push
+needs about its size there (up to `--max-body`), for
+each push running at once.
 
 ### Example systemd unit
 
@@ -94,7 +98,8 @@ After=network.target
 [Service]
 User=vcs
 WorkingDirectory=/srv/vcs
-ExecStart=/usr/bin/python3 -u /srv/vcs/vcs-server.py \
+Environment=TMPDIR=/var/tmp
+ExecStart=/opt/vcs/vcs-server \
     -p 42000 -s /srv/vcs/storage -u /srv/vcs/users.json
 Restart=on-failure
 
@@ -109,7 +114,7 @@ an [ntfy](https://ntfy.sh) server, to be read on a
 phone, in a browser or by a script:
 
 ```
-python3 -u vcs-server.py -p 42000 \
+/opt/vcs/vcs-server -p 42000 \
     -s /srv/vcs/storage -u /srv/vcs/users.json \
     --notify /srv/vcs/notify.json
 ```
@@ -343,7 +348,7 @@ repository on the server.
 
 1. Generate a token:
    ```
-   python3 vcs-server.py --gen-token
+   /opt/vcs/vcs-server --gen-token
    token:        <token>
    token_sha256: <hex>
    ```
@@ -443,7 +448,7 @@ the archive in place, so copy it while the server
 is stopped, or check the copy afterwards:
 
 ```
-python3 -m zipfile -t backup/proj.zip
+unzip -tq backup/proj.zip
 ```
 
 Copy `<name>.zip.journal` too if it exists: it is
@@ -462,13 +467,13 @@ with `vcs push --force`.
 
 ### Export a commit
 
-`vcs_export.py` writes the files of one commit as
+`vcs-export` writes the files of one commit as
 plain files (no `.myvcs`). It reads the archive
 directly, so the server does not have to run:
 
 ```
-python3 vcs_export.py <storage>/proj.zip out
-python3 vcs_export.py <storage>/proj.zip out 3f96f0b4
+/opt/vcs/vcs-export <storage>/proj.zip out
+/opt/vcs/vcs-export <storage>/proj.zip out 3f96f0b4
 ```
 
 * The third argument is a full commit hash or a
@@ -489,7 +494,6 @@ python3 vcs_export.py <storage>/proj.zip out 3f96f0b4
 * While the server is pushing to the same archive,
   reading can fail: run it again, or export from a
   backup copy.
-
 ### Force push
 
 `vcs push --force` by an `admin` replaces the
@@ -540,10 +544,15 @@ be deleted; `-f` overrides this.
 
 ## 6. Upgrading the Server
 
-1. Stop the server.
-2. Back up the storage dir.
-3. Copy all `*.py` files and `MANUAL.md`.
-4. Start the server and open `/` to check it.
+1. Back up the storage dir (see *Back up*).
+2. Replace the binary and `MANUAL.md`: rename or
+   remove the old binary first (Linux will not write
+   over a running one).
+3. Restart the server and open `/` to check it.
+
+The last version written in Python is commit
+`e48abc74`. It reads the same storage and settings
+files; never run two servers on one storage folder.
 
 Archive format changes are backward compatible:
 archives of older versions are read as they are.

@@ -6,27 +6,57 @@ file current; the session history is in HISTORY.TXT.
 
 Process
 -------
-- Before a task: "python vcs-cli.py pull" (run it
-  before writing the plan into BACKLOG.TXT: pull
-  refuses to run on a dirty working copy and has no
-  --force).
+- Before a task: "vcs pull" (run it before writing
+  the plan into BACKLOG.TXT: pull refuses to run on
+  a dirty working copy and has no --force).
 - After a task: commit + push, message
   "[<task number>] <description>".
 - Plans go to BACKLOG.TXT ("Awaiting approval: N")
   and are implemented only after the user approves.
 - Notify the user: C:\bin\say.cmd "<phrase>" (UTF-8,
-  Russian, no encoding).
+  Russian, no encoding). On macOS the script is
+  /Users/admin/bin/say.cmd.
+- The product is Oberon only (task 144). The Python
+  version was removed; its last state is commit
+  e48abc74. Python remains for the tests and tools/.
 - Tests: python -m unittest discover -s tests
-  (303 tests, 3-5 min; test_multi and test_srv
-  start real servers on free ports; Windows-only
-  tests are skipped elsewhere). On macOS the notify
-  script is /Users/admin/bin/say.cmd.
+  (261 tests; about 1 min when the files are split
+  into 6 parallel runs, the timing tests test_prog
+  and test_sig after them). One mode: the binaries
+  of bin/<platform>; VCS_BIN, VCS_SRV_BIN and
+  VCS_EXP_BIN name other ones (docs/PORT.MD).
+  Rebuild bin/ before the tests after a change.
+- tests/*.dat hold the answers of the Python version
+  (zlib JSON, "Class.method": [values]), recorded on
+  Windows; they cannot be recorded again. Edit a
+  value by hand when an answer changes on purpose.
+- is_zipfile() of Python 3.14 also reads the first
+  central directory entry (tests of damaged files).
 - Formatting rules (CR+LF, 65 columns, 8.3 names) do
   not apply to Python (user decision 2026-12-18).
   8.3 names were treated as formatting too; the user
   did not object. Documents: CR+LF, <= 65 columns.
 - Git Bash grep strips CR: check CR+LF with Python
   (data.count(b"\r\n")), not with grep.
+
+The sections below that name vcs*.py files or Python
+functions were written for the removed version; the
+Oberon modules keep that behaviour (PORT.MD, table
+of modules).
+
+Root search (task 149)
+----------------------
+- vcs run in a temporary folder inside a working copy
+  (build/ of this project) finds that copy and works
+  on it, reset --hard and clean -f too. fixlib.py sets
+  VCS_CEILING to the temporary folder: every test that
+  starts a program must import it (clicmd, srvutil do).
+- Junctions: the scan does not enter them (as links),
+  so a scope through one is refused.
+- A .myvcs is looked for with Lstat: a dangling link
+  of that name also ends the search.
+- SSL_CERT_FILE and SSL_CERT_DIR are made absolute
+  before the Chdir (a ":" list in DIR is not split).
 
 Reliability rules (user request 2026-12-19)
 -------------------------------------------
@@ -411,33 +441,6 @@ Stopping (task 78)
   and CTRL_BREAK_EVENT. srvutil gives the server
   stdin=DEVNULL (no key watcher).
 
-ZIP read by many threads (task 79)
-----------------------------------
-- Python < 3.10.14 (macOS CLT ships 3.9.6): ZipFile
-  .open() calls the file's tell() outside the zip
-  lock; it races another thread's buffered read,
-  which then reads from a wrong offset: Bad CRC-32
-  (pull: ~1 in 10 runs, 8 workers, 3000 objects).
-  Fixed in CPython 3.10.x and 3.11+.
-- Every ZipFile shared by threads is a SharedZip
-  (vcsvalid): seek/read/tell of the file under one
-  lock. Users: client _fetch_batch, server Archive.
-- Test with a full Python 3.9 build; the Windows
-  embeddable one ignores the script dir (._pth).
-
-Python 3.9 compatibility (task 80)
-----------------------------------
-- Minimum 3.9 (macOS CLT); tests pass on 3.9.6 and
-  3.14. Newer-only APIs met so far: rmtree(onexc)
-  3.12 (onerror before), st_birthtime_ns on Windows
-  3.12 (st_ctime_ns before), SpooledTemporaryFile
-  .seekable() 3.11 (ZipFile.open() needs it: a push
-  body is read through SharedZip).
-- Run: the Windows embeddable 3.9.6 zip with
-  python39._pth deleted (else the script dir and
-  tests/ are not on sys.path), then
-  python -m unittest discover -s tests.
-
 Server append cost (task 50, decided 2026-12-19)
 ------------------------------------------------
 - A push rewrites the central directory of the repo
@@ -482,10 +485,12 @@ The server is https://developers.com.ua:42000
 (Ubuntu, systemd unit vcs, files in /opt/vcs,
 storage /storage/vcs). The remote of this working
 copy is https://developers.com.ua:42000/vcs.
-On upgrade the server gets all *.py files and
-MANUAL.md, then a restart. Old clients keep working
-(full /info list); new clients fall back on an old
-server.
+The server is the binary bin/linux64/vcs-server with
+MANUAL.md beside it; the unit sets
+Environment=TMPDIR=/var/tmp (/tmp may be a tmpfs:
+MANUAL.md, section 2). Upgrade: replace them and
+restart. Old clients keep working (full /info list);
+new clients fall back on an old server.
 
 Server port (task 81)
 ---------------------
@@ -559,21 +564,20 @@ Server review fixes (2026-12-25)
   the server HEAD, so before this the only way out
   of unrelated histories (zrdx: server import
   without history) was 'reset --hard <server hash>'.
-- Installed tool (task 100): ~/bin/vcs was a copy
-  in ~/vcs (stale: no progress bar); since
-  2026-12-25 it is a symlink to this tree's
-  vcs-cli.py, so 'vcs commit/push' run the code being
-  edited: keep the tree working between commands.
-  Bump VERSION in vcs-cli.py for releases.
-  tests/test_inst.py checks that MANUAL section 2
-  names and copies only existing files.
+- Installed tool: install a copy of the binary, never
+  a link into the working copy. The version is the
+  constant Version of src/VCS.MOD; tests/test_inst.py
+  checks it and what MANUAL section 2 names.
+  The task 100 symlink on macOS (~/bin/vcs ->
+  vcs-cli.py of this tree) is broken since task 144:
+  replace it by a copy of bin/macos64/vcs.
 - Push walk (task 91): check_push walks new_head
   down to old_head once (_new_commits): a fast-
   forward reads only the new commits (was the whole
   history twice, under the write lock). Not reached:
   409, or force by admin: the old history is read
   once to stop the checks at the first shared commit.
-- Memory (tasks 101-104): bench tests/memrun.py DIR
+- Memory (tasks 101-104): bench tests/memrun.py (removed)
   (synthetic repos big/wide/deep, RSS per request,
   tracemalloc per cache). Archive cache (task 101):
   LRU of ARCHIVES_MAX 8; a pushed-out Archive is not
@@ -712,7 +716,7 @@ Server review fixes (2026-12-25)
   pull --abort). require_clean() checks tracked files
   only. A damaged HEAD counts all files as tracked.
   Rebase keeps the merged tree in REBASE 'merged';
-  --continue commits only its paths. tests/wcutil.py:
+  --continue commits only its paths. tests/wcutil.py (removed):
   commit_of(), track() for direct materialize tests.
 - Tasks 115-118: push with nothing to send and the
   same HEAD prints 'Everything up to date.' (no
@@ -728,3 +732,83 @@ Server review fixes (2026-12-25)
 - Task 120: resolve_commit_prefix() takes a tag name
   first (no '/', '\', ':', '.', '..'), then a hash
   prefix of MIN_PREFIX (4)+ chars.
+
+Exporter port (task 136)
+------------------------
+- Shared unpacking is SBLOB.MOD (exporter, snapshot,
+  object route, blob sizes); SIDX is near 1300 lines.
+- Sidx.Tick: told the bytes written, FALSE stops.
+  After a stop the target is partial: check stopped.
+- A stop must not look like a failure: a loop that it
+  ends early reports nothing (commit prefix search).
+- Os.Arg is 1-based: Arg(1) .. Arg(ArgCount()).
+- Oberon texts of a ZIP error come from Sidx.BadZip,
+  wrapped by StrToInt; VEXPORT.ErrText unwraps them.
+- Tests: a stop or a collision is made while a big
+  export runs (tests/test_export.py, class Running).
+- Do not run the suite in two modes at once: timing
+  tests fail under load, and test_inst runs vcs in the
+  project itself, where the lock refuses the second.
+
+One server per storage (tasks 141-143)
+--------------------------------------
+- Nothing in the storage is touched before server.lock
+  is held and the address is free (PORT.MD, Start).
+- ogo gives no error code of AcquireLock: "taken" is
+  told by the text ("locked a portion" on Windows,
+  "resource temporarily unavailable" on Unix).
+- Go opens files without delete sharing: Windows keeps
+  an open temporary, so Sreq still lists the open ones.
+- Http.Shutdown does not close busy connections; a
+  handler may still run while the folder is removed.
+- Tests: test_vsrv Server.temps() looks below TMP, the
+  private folder itself not counted while it runs.
+- A killed test server leaves an empty vcs-srv-*
+  folder in TMP: run the suite with TMP in a scratch
+  folder and delete that.
+
+Linux check (2026-12-29, tasks 135-143)
+---------------------------------------
+- Ubuntu 26.04 x86_64, no ogo there: the linux64 binaries
+  pass every test that needs no ogo, SIGTERM included.
+- Not run there: test_big and the 192 MB push of test_vsrv
+  Stop (300 MB memory limit), SIGHUP, the ogo driver tests.
+- macos64 binaries were never run.
+- An archive name that is a folder: Unix opens it, Windows
+  does not; Sops.Acquire tests IsDir.
+- A cap test must wait after start_server: its probe
+  connection holds a slot for a moment (both servers).
+
+Slow links (task 148)
+---------------------
+- rt.ogo Http.Do sets the read limit when the connection
+  opens: the wait for the answer runs during the upload,
+  so a pack that took over 300 s always failed. Vnet
+  UploadMs adds 1 ms per 4 bytes (up to 6 hours).
+- A download is safe: every read starts the limit anew.
+- tests/test_slow.py (VCS_SLOW=1, 6 minutes) proves it.
+
+Parallel push (task 145)
+------------------------
+- Server limit --max-conn: an extra connection gets 503 and
+  is closed unread, so the client often sees a reset, not
+  503 (over TLS always). Hence a stream gives up on any
+  transient failure while others run, not on 503 alone.
+- Such a stream does not come back: a short outage leaves
+  the push with fewer streams.
+- Packs are cut greedily: often one more than streams; with
+  objects near the pack size the gain drops.
+- Measured on localhost, 60 MB, 2 MB/s a connection: before
+  30.4 s, 1 stream 30.5 s, 6: 7.2 s, 16: 3.2 s. Peak MB of
+  client/server: 14/15 (1), 15/16 (6), 17/19 (16).
+- Not tried: TLS, a real network, Linux and macOS, a race
+  detector (needs cgo).
+
+Parallel renames (task 154)
+---------------------------
+- Windows: threads renaming files of one folder at once are
+  up to 80 times slower than one thread (160 files: 0.06 s
+  with 1, 4.7 s with 8). Creating files alone is not slow.
+- So Vstore.Rename and Vstore.ReplaceFile hold a mutex; use
+  them, not Files.Rename, in threads.
+- Clone of 500 files of 1 KB: 15.3 s before, 0.8 s now.

@@ -14,13 +14,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tests"))
 
-from srvutil import start_server  # noqa: E402
+from srvutil import server, start_server  # noqa: E402
+from clicmd import client  # noqa: E402
 
 
 class ServerPort(unittest.TestCase):
     def test_default_port(self):
         r = subprocess.run(
-            [sys.executable, str(ROOT / "vcs-server.py"), "-h"],
+            [*server(), "-h"],
             capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("default: 42000", r.stdout)
@@ -43,9 +44,9 @@ class ServerPort(unittest.TestCase):
         for args in (("init",), ("remote", url),
                      ("commit", "-m", "a"), ("push",)):
             r = subprocess.run(
-                [sys.executable, str(ROOT / "vcs-cli.py"),
-                 *args], cwd=d / "w", capture_output=True,
-                text=True, env=dict(os.environ, VCS_USER="u"))
+                [*client(), *args], cwd=d / "w",
+                capture_output=True, text=True,
+                env=dict(os.environ, VCS_USER="u"))
             self.assertEqual(r.returncode, 0,
                              r.stdout + r.stderr)
 

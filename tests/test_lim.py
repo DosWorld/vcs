@@ -1,63 +1,28 @@
 """
-Large file guards: bounded peek/size of objects,
-diff and merge limits, fsck by blocks, web pages and
-snapshot of a big file.
+Large file guards and command line checks: diff and
+fsck of big files, unknown arguments, tags, a damaged
+config or tree, web pages and snapshot of a big file.
 Run: python -m unittest discover -s tests
 """
 import hashlib
 import io
-import importlib.util
 import json
 import os
 import subprocess
 import sys
 import tempfile
-import tracemalloc
 import unittest
 import urllib.request
 import zipfile
 import zlib
 from pathlib import Path
-from unittest import mock
 
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "tests"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import vcsmerge  # noqa: E402
-import vcsvalid  # noqa: E402
 from srvutil import start_server  # noqa: E402
+from clicmd import client  # noqa: E402
 
 MB = 1 << 20
-CLI = str(ROOT / "vcs-cli.py")
-
-
-def blocks(raw: bytes, n: int = 64 << 10):
-    return (raw[i:i + n] for i in range(0, len(raw), n))
-
-
-class Peek(unittest.TestCase):
-    def test_peek_and_size(self):
-        raw = zlib.compress(bytes(40 * MB))
-        tracemalloc.start()
-        head, more = vcsvalid.peek(blocks(raw), MB)
-        size = vcsvalid.unpacked_size(blocks(raw))
-        peak = tracemalloc.get_traced_memory()[1]
-        tracemalloc.stop()
-        self.assertEqual((len(head), more, size),
-                         (MB, True, 40 * MB))
-        self.assertLess(peak, 8 * MB)
-        small = zlib.compress(b"abc")
-        self.assertEqual(vcsvalid.peek(blocks(small), 3),
-                         (b"abc", False))
-        self.assertEqual(vcsvalid.peek(blocks(small), 2),
-                         (b"ab", True))
-
-    def test_merge_large_is_binary(self):
-        merged, conflicts = vcsmerge.merge_trees(
-            {"f": "b"}, {"f": "o"}, {"f": "t"},
-            lambda h: None, lambda data: data)
-        self.assertEqual((merged, conflicts), ({"f": "t"}, ["f"]))
 
 
 class Cli(unittest.TestCase):
@@ -69,7 +34,7 @@ class Cli(unittest.TestCase):
         self.tmp.cleanup()
 
     def vcs(self, *args, ok=True):
-        r = subprocess.run([sys.executable, CLI, *args],
+        r = subprocess.run([*client(), *args],
                            cwd=self.d, capture_output=True,
                            text=True, env=dict(os.environ,
                                                VCS_USER="u"))
@@ -170,32 +135,6 @@ class Cli(unittest.TestCase):
         self.vcs("token", "secret")
         self.assertEqual(cfg.stat().st_mode & 0o777, 0o600)
 
-    def test_clone_rollback_removes_files(self):
-        """A clone that fails after writing files leaves
-        nothing behind."""
-        dest = self.d / "c"
-        dest.mkdir()
-        cwd = os.getcwd()
-
-        def pull():
-            Path("f.txt").write_text("written")
-            Path("d").mkdir()
-            Path("d/g").write_text("x")
-            os.chmod("d/g", 0o444)
-            raise KeyboardInterrupt
-        spec = importlib.util.spec_from_file_location("cli", CLI)
-        cli = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(cli)
-        try:
-            with mock.patch.object(cli, "cmd_pull", pull), \
-                    mock.patch.object(cli, "cmd_remote"), \
-                    mock.patch("sys.stdout"), \
-                    self.assertRaises(KeyboardInterrupt):
-                cli.cmd_clone("http://x/r", str(dest))
-        finally:
-            os.chdir(cwd)
-        self.assertEqual(list(dest.iterdir()), [])
-
     def test_damaged_head_tree_is_an_error(self):
         """Read as empty, a lost tree made every file look
         new (a commit would then re-add, a checkout
@@ -239,7 +178,7 @@ class Web(unittest.TestCase):
                 for args in (["init"], ["remote",
                              f"http://127.0.0.1:{port}/r"],
                              ["commit", "-m", "m"], ["push"]):
-                    subprocess.run([sys.executable, CLI, *args],
+                    subprocess.run([*client(), *args],
                                    cwd=w, env=env, check=True,
                                    capture_output=True)
                 base = f"http://127.0.0.1:{port}"

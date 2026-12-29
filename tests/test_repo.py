@@ -12,13 +12,12 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 
 from srvutil import start_server  # noqa: E402
-from vcsauth import token_hash  # noqa: E402
+from fixlib import token_hash  # noqa: E402
+from clicmd import client  # noqa: E402
 
-CLI = str(ROOT / "vcs-cli.py")
 TOKEN = "secret-token"
 NOT_REPO = "not a vcs repository (run 'vcs init' first)"
 DAMAGED = ".myvcs is damaged: objects/ is missing."
@@ -27,7 +26,7 @@ DAMAGED = ".myvcs is damaged: objects/ is missing."
 def vcs(cwd, *args, token=""):
     """Return (exit code, stdout + stderr)."""
     env = dict(os.environ, VCS_TOKEN=token, VCS_USER="alice")
-    r = subprocess.run([sys.executable, CLI, *args], cwd=cwd,
+    r = subprocess.run([*client(), *args], cwd=cwd,
                        env=env, capture_output=True, text=True)
     return r.returncode, r.stdout + r.stderr
 

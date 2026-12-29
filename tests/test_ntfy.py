@@ -1,10 +1,8 @@
 """
 Push notifications: a live vcs-server with --notify and
-a fake ntfy server; unit tests of the pure parts.
+a fake ntfy server.
 Run: python3 -m unittest discover -s tests
 """
-import contextlib
-import io
 import json
 import os
 import subprocess
@@ -13,18 +11,15 @@ import tempfile
 import threading
 import time
 import unittest
-import zlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 
-import vcsntfy  # noqa: E402
-from vcsauth import token_hash  # noqa: E402
+from fixlib import token_hash  # noqa: E402
 from srvutil import free_port, start_server  # noqa: E402
+from clicmd import client  # noqa: E402
 
 
 class FakeNtfy(BaseHTTPRequestHandler):
@@ -82,7 +77,7 @@ class Push(unittest.TestCase):
         env = dict(os.environ, VCS_TOKEN="tA",
                    VCS_USER="alice")
         r = subprocess.run(
-            [sys.executable, str(ROOT / "vcs-cli.py"), *args],
+            [*client(), *args],
             cwd=self.work, env=env, capture_output=True,
             text=True)
         self.assertEqual(r.returncode, 0,
@@ -194,159 +189,6 @@ class Push(unittest.TestCase):
 
 CFG = {"url": "http://x/", "prefix": "p", "token": "",
        "web_url": ""}
-
-
-class Redirect(BaseHTTPRequestHandler):
-    def log_message(self, *args):
-        pass
-
-    def do_POST(self):
-        self.server.hits.append(self.command)
-        self.rfile.read(int(self.headers["Content-Length"]))
-        self.send_response(302)
-        self.send_header("Location", "/elsewhere")
-        self.send_header("Content-Length", "0")
-        self.end_headers()
-
-    do_GET = do_POST
-
-
-def sent_errors(cfg):
-    """stderr of sending one message."""
-    err = io.StringIO()
-    with contextlib.redirect_stderr(err):
-        vcsntfy.send(cfg, [{"topic": "t"}])
-    return err.getvalue()
-
-
-def blob(obj):
-    """A stored object of a dict, or None."""
-    return None if obj is None else \
-        zlib.compress(json.dumps(obj).encode())
-
-
-class Pure(unittest.TestCase):
-    def test_topic_name(self):
-        self.assertEqual(
-            vcsntfy.topic_name("a.b c/d-E_1\u044f"),
-            "a_b_c_d-E_1_")
-        self.assertEqual(vcsntfy.topic_name("x" * 80),
-                         "x" * 64)
-
-    def test_message(self):
-        commits = [
-            ("a" * 64, {"message": "new\nbody",
-                        "author": "alice"}),
-            ("b" * 64, {"message": "old", "author": "bob"})]
-        body = vcsntfy.build_messages(
-            CFG, "r", "alice", "a" * 64, commits, 2, False)[0]
-        self.assertEqual(
-            body["message"],
-            "[aaaaaaaa] new\n[bbbbbbbb] old (bob)")
-        self.assertNotIn("click", body)
-
-    def test_token_masked(self):
-        cfg = dict(CFG, token="tk_secret")
-        with mock.patch.object(
-                vcsntfy._OPENER, "open",
-                side_effect=OSError("bad tk_secret")):
-            err = sent_errors(cfg)
-        self.assertIn("notify: t: bad ***", err)
-        self.assertNotIn("tk_secret", err)
-
-    def test_redirect_refused(self):
-        server = HTTPServer(("127.0.0.1", 0), Redirect)
-        server.hits = []
-        threading.Thread(target=server.serve_forever,
-                         args=(0.05,), daemon=True).start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
-        url = f"http://127.0.0.1:{server.server_port}/"
-        err = sent_errors(dict(CFG, url=url, token="tk_s"))
-        self.assertIn("302", err)
-        self.assertNotIn("tk_s", err)
-        self.assertEqual(server.hits, ["POST"])
-
-    def test_rewrite_and_walk_cap(self):
-        def get(sha):
-            if sha == "side":
-                return blob({"message": "s", "tree": "",
-                             "parent": "1"})
-            n = int(sha)
-            return blob({"message": "m", "tree": "",
-                         "parent": str(n - 1) if n else ""})
-
-        commits, total, reached = vcsntfy.new_commits(
-            get, "side", "3")
-        self.assertEqual(([s for s, _ in commits], total,
-                          reached), (["side"], 1, False))
-        self.assertEqual(vcsntfy.new_commits(get, "2", "5"),
-                         ([], 0, False))
-        with mock.patch.object(vcsntfy, "MAX_WALK", 30):
-            commits, total, _ = vcsntfy.new_commits(
-                get, "99", "")
-        self.assertIsNone(total)
-        body = vcsntfy.build_messages(
-            CFG, "r", "u", "99", commits, total, False)[0]
-        self.assertTrue(
-            body["message"].endswith("\n... and more"))
-
-    def test_cap(self):
-        objs = {str(i): {"message": f"m{i}", "tree": "",
-                         "parent": str(i - 1) if i else ""}
-                for i in range(25)}
-
-        def get(sha):
-            return blob(objs.get(sha))
-
-        commits, total, reached = vcsntfy.new_commits(
-            get, "24", "")
-        self.assertEqual((len(commits), total, reached),
-                         (20, 25, False))
-        self.assertEqual(commits[0][0], "24")
-        lines = vcsntfy.build_messages(
-            CFG, "r", "u", "24", commits, total,
-            False)[0]["message"].split("\n")
-        self.assertEqual(len(lines), 21)
-        self.assertEqual(lines[-1], "... and 5 more")
-        self.assertEqual(
-            vcsntfy.new_commits(get, "24", "22")[1:],
-            (2, True))
-
-    def test_settings(self):
-        self.assertIsNone(vcsntfy.parse_settings(
-            {"enabled": False}))
-        for bad in ([], {"enabled": "yes"},
-                    {"enabled": True, "url": "http://x"},
-                    {"enabled": True, "prefix": "p"},
-                    dict(CFG, enabled=True, prefix="a.b"),
-                    dict(CFG, enabled=True, prefix="p" * 33),
-                    dict(CFG, enabled=True, token="t\n")):
-            with self.assertRaises(ValueError, msg=bad):
-                vcsntfy.parse_settings(bad)
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "n.json"
-            notifier = vcsntfy.Notifier(path)
-            err = io.StringIO()
-            with contextlib.redirect_stderr(err):
-                self.assertIn(": missing)", notifier.status())
-                path.write_text("{bad")
-                self.assertIn(": invalid)", notifier.status())
-                self.assertIsNone(notifier.settings())
-                self.assertIsNone(notifier.settings())
-            self.assertEqual(err.getvalue().count("\n"), 1)
-            path.write_text('{"enabled": false}')
-            self.assertIn(": disabled)", notifier.status())
-            path.write_text(json.dumps(
-                dict(CFG, enabled=True)))
-            self.assertTrue(
-                notifier.status().startswith("on ("))
-            unreadable = vcsntfy.Notifier(Path(tmp))
-            err = io.StringIO()
-            with contextlib.redirect_stderr(err):
-                self.assertIsNone(unreadable.settings())
-                self.assertIsNone(unreadable.settings())
-            self.assertEqual(err.getvalue().count("\n"), 1)
 
 
 if __name__ == "__main__":

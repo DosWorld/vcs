@@ -1,0 +1,556 @@
+# Oberon-07 sources of vcs
+
+## Layout
+
+| Path     | Contents                                    |
+|----------|---------------------------------------------|
+| src/     | Oberon-07; mains VCS.MOD, VSERVER.MOD,      |
+|          | VEXPORT.MOD                                 |
+| src/lib/ | unused: libraries belong to rt.ogo (owner) |
+| tools/   | BUILD.PY; CFG.PY names paths and targets    |
+| build/   | work files: go/, VLIB.ogo, Go caches        |
+| bin/     | built programs, one folder per target       |
+
+## Build
+
+```
+python tools/BUILD.PY               all, three programs
+python tools/BUILD.PY --only win64  repeatable
+python tools/BUILD.PY --prog vcs-server      repeatable
+python -m unittest tests.test_ob7
+```
+
+## Tools
+
+| Tool       | Default path (override: env variable)     |
+|------------|-------------------------------------------|
+| Python 3   | build and tests only, stdlib              |
+| ogo        | C:\dev\ogo\bin\ogo.exe (OGO); rt.ogo      |
+|            | lies beside it                            |
+| Go         | C:\dev\toolchain\go\bin\go.exe (GO)       |
+| OSTYLE     | C:\dev\tp2c\bin\OSTYLE.EXE (OSTYLE),      |
+|            | tests only                                |
+
+Go runs offline; its caches are under build/.
+OSTYLE cannot parse foreign modules (MODULE ["..."]), so
+the format test skips them.
+
+## Targets
+
+| Folder  | GOOS    | GOARCH | Files                     |
+|---------|---------|--------|---------------------------|
+| win64   | windows | amd64  | vcs.exe, vcs-server.exe,  |
+|         |         |        | vcs-export.exe            |
+| linux64 | linux   | amd64  | vcs, vcs-server,          |
+|         |         |        | vcs-export                |
+| macos64 | darwin  | amd64  | vcs, vcs-server,          |
+|         |         |        | vcs-export                |
+
+## Flow
+
+```mermaid
+flowchart LR
+  LIB[src/lib] -->|zipfile, if *.MOD| V[build/VLIB.ogo]
+  SRC["VCS, VSERVER, VEXPORT"] --> O["ogo build -GOOS -GOARCH"]
+  V --> O
+  RT[rt.ogo] --> O
+  O --> B["bin/TARGET/vcs, -server, -export"]
+```
+
+## Tests
+
+`python -m unittest discover -s tests`: the tests start the
+binaries of the current platform (bin/win64, linux64 or
+macos64) or build a driver program from src/.
+
+| Item           | Meaning                              |
+|----------------|--------------------------------------|
+| VCS_BIN        | another client binary, relative to   |
+|                | the root                             |
+| VCS_SRV_BIN    | another server binary                |
+| VCS_EXP_BIN    | another exporter binary              |
+| tests/         | client(), exporter(): argv prefix    |
+| clicmd.py      |                                      |
+| tests/         | server(), start_server(), a proxy    |
+| srvutil.py     |                                      |
+| tests/         | builds repositories and archives for |
+| fixlib.py      | the tests (not a copy of a program)  |
+| tests/*.dat    | expected answers (see below)         |
+| tools/PTEST.PY | runs the suite against a client      |
+| tools/STEST.PY | runs the suite against a server      |
+
+The programs replaced Python ones, removed after commit
+`e48abc74`. The files `tests/*.dat` (zlib-compressed JSON)
+keep the answers those gave: web pages, server operations and
+answers, object stores, exports. They were recorded once on
+Windows and cannot be recorded again from these sources. A
+change of an intended answer is made by hand in the file.
+
+```
+python tools/BUILD.PY --only win64
+python tools/PTEST.PY [--bin PATH] [--list-failed] [mod]...
+python tools/STEST.PY [--bin PATH] [--list-failed] [mod]...
+```
+
+PTEST.PY prints total, passed, failed, errors, skipped and the
+ids of the passing tests; a test not run since its class setup
+failed is an error. Exit code 0 unless the run itself crashed.
+
+```mermaid
+flowchart LR
+  P[PTEST.PY] -->|VCS_BIN| C[child: unittest]
+  Q[STEST.PY] -->|VCS_SRV_BIN| C
+  C -->|client| B[binary]
+  C --> S["server()"]
+  B --> S
+  C -->|id, outcome| P
+```
+
+## Parallel push (task 145)
+
+```mermaid
+sequenceDiagram
+  participant C as VCMD3
+  participant P as VPUSH
+  participant W as streams (1..16)
+  participant S as vcs-server
+  C->>S: GET info, POST missing
+  C->>P: Upload(missing, sizes, HEAD)
+  P->>W: Spawn, a queue of packs under a mutex
+  par each stream, one temp file at a time
+    W->>S: POST /objects (pack)
+    S-->>W: 200
+  end
+  P->>P: all streams ended, no failure
+  P->>S: POST /push (HEAD only)
+  S-->>C: head, or 409
+```
+
+```mermaid
+flowchart TD
+  R{answer of a pack} -->|2xx| N[next pack]
+  R -->|network, 502-504, after 3 tries| O{other streams?}
+  O -->|yes| Q[pack back in the queue, stream ends]
+  O -->|no| F[failure: quit]
+  R -->|other| F
+  F --> T[truncate the pack files of the running uploads]
+  SIG[stop signal] --> T
+  T --> W["wait 1.5 s at most, remove temps"]
+```
+
+| Item        | Behaviour                                  |
+|-------------|--------------------------------------------|
+| 1 stream or | packs in turn, the last one with HEAD to   |
+| 1 pack      | /push; output as before task 145           |
+| cancel      | rt.ogo Http has no cancel: a body cut short|
+|             | of Content-Length ends the request; a wait |
+|             | for the answer cannot be ended             |
+| progress    | Http callbacks name no request: one        |
+|             | procedure per slot (Sent0..Sent15)         |
+| temp files  | push-*.tmp left by a killed run are        |
+|             | removed by the next push                   |
+
+## Working copy root and scope (task 149)
+
+```mermaid
+flowchart TD
+  C["command (not init, clone, version)"] --> E[Vroot.Enter]
+  E -->|walk textual parents of Getwd| F{.myvcs found?}
+  F -->|no| M[not a vcs repository]
+  F -->|yes, above| D["Chdir(root); scope = names on disk"]
+  F -->|yes, here| P
+  D --> I{inside .myvcs?}
+  I -->|yes| X[exit 1]
+  I -->|no| P{Vstore.RepoProblem}
+  P -->|damaged| X
+  P -->|ok, commit or clean| S{"CheckScope: link or ignored?"}
+  S -->|yes| X
+  S -->|no| SC["Vscan.ScanFolder(scope)"]
+  SC -->|commit| MG["Vroot.Merge(HEAD tree, scan)"]
+  SC -->|clean| CL["untracked of scope; empty dirs below it"]
+```
+
+`Vroot.scope` is "" at the root. Paths are compared by whole
+components, case folded on Windows and macOS. `Merge` keeps the
+spelling of HEAD for the folders above the scope. The INDEX
+entries outside a scanned folder are carried over.
+
+## Modules (src/)
+
+The names in the second column, and those in the difference
+tables below, are of the removed Python version (e48abc74).
+
+| File        | Replaced Python module / role                |
+|-------------|----------------------------------------------|
+| VCOL.MOD    | 64 KB IoBuf, StrList and Json.Node-backed Map|
+| VPROG.MOD   | vcsprog: stderr progress bar by phases       |
+| VSIG.MOD    | vcssig: stop signals via rt.ogo Signal/Sync  |
+| VVALID.MOD  | vcsvalid: Regexp checks, trees, zlib streams |
+| VPACK.MOD   | vcspack: objects_since negotiation walk      |
+| VSTORE.MOD  | vcsrepo/vcsfile: store, locks, UNSYNCED, refs|
+| VCFG.MOD    | vcsrepo: config.json, remote, user, token    |
+| VSCAN.MOD   | vcsrepo: .myvcsignore, Regexp.Match, INDEX   |
+| VWORK.MOD   | vcsrepo: TARGET journal, materialize, resume |
+| VNET.MOD    | vcsrepo: HTTP retries, missing/since, fetch  |
+| VDIFF.MOD   | difflib: Myers O((N+M)D) unified diff        |
+| VMERGE.MOD  | vcsmerge: 3-way merge, conflict markers      |
+| VREBASE.MOD | vcsrebase: pull rebase, --continue, --abort  |
+| VROOT.MOD   | new: root search, scope of commit and clean  |
+| VCMD1.MOD   | vcs-cli: init, remote, token, user, repos    |
+| VCMD2.MOD   | vcs-cli: status, diff, commit, log, tag, fsck|
+| VCMD3.MOD   | vcs-cli: push, pull, reset, gc, clone        |
+| VPUSH.MOD   | new: upload of a push, parallel streams      |
+| VCS.MOD     | vcs-cli: argument parser and CLI dispatch    |
+| SIDX.MOD    | vcsidx: server ZIP/ZIP64 reader and index    |
+| SBLOB.MOD   | unpack an object by blocks, with hash check  |
+| SSTORE.MOD  | vcsstore: append, journal, recover, rewrite  |
+| SHIST.MOD   | vcshist: history walk, build_index, diff     |
+| SHIDX.MOD   | vcshidx: <repo>.zip.idx cache and LRU        |
+| SOPS.MOD    | vcsops: locks, archive cache, push, gc       |
+| SAUTH.MOD   | vcsauth: users file, tokens, roles           |
+| SNTFY.MOD   | vcsntfy: ntfy push notifications             |
+| SMD.MOD     | vcsmd: Markdown to HTML, linear time         |
+| SPAGE.MOD   | vcsweb: escaping, page shell, shared HTML    |
+| SREPO.MOD   | vcsweb: repository summaries, sizes, ZIP     |
+| SWEB.MOD    | vcsweb: the pages and the snapshot           |
+| SREQ.MOD    | vcs-server: query, auth, body, answers, temps|
+| SAPI.MOD    | vcs-server: routes and handlers              |
+| SOPT.MOD    | vcs-server: command line (as argparse)       |
+| VSERVER.MOD | vcs-server: start, banner, graceful stop     |
+| VEXPORT.MOD | vcs_export: offline export of one commit     |
+
+```mermaid
+flowchart TD
+  VCS[VCS] --> VCMD1[VCMD1] & VCMD2[VCMD2] & VCMD3[VCMD3]
+  VCMD3 --> VCMD1 & VCMD2 & VREBASE[VREBASE] & VNET[VNET]
+  VCMD3 --> VPUSH[VPUSH]
+  VPUSH --> VNET & VSTORE & VPROG & VSIG & VCOL
+  VCMD2 --> VDIFF[VDIFF] & VWORK[VWORK] & VSCAN[VSCAN]
+  VCMD1 --> VNET & VCFG[VCFG]
+  VREBASE --> VMERGE[VMERGE] & VWORK & VSTORE[VSTORE]
+  VMERGE --> VDIFF & VSCAN & VSTORE
+  VNET --> VCFG & VSTORE & VPACK[VPACK] & VVALID[VVALID]
+  VWORK --> VSCAN & VSTORE & VVALID
+  VSCAN --> VSTORE & VVALID
+  VSTORE --> VVALID & VPROG[VPROG] & VSIG[VSIG] & VCOL[VCOL]
+  VDIFF & VPACK & VVALID --> VCOL
+  SOPS[SOPS] --> SHIDX[SHIDX] & SHIST[SHIST] & SSTORE[SSTORE]
+  SOPS --> SIDX[SIDX] & VPACK & VVALID
+  SHIDX --> SHIST & SIDX
+  SSTORE --> SIDX
+  SHIST --> SIDX & VDIFF & VVALID
+  SIDX --> VVALID & VCOL
+  SAUTH[SAUTH] --> VVALID & VCOL
+  SNTFY[SNTFY] --> SHIST & VVALID
+  SWEB[SWEB] --> SREPO[SREPO] & SMD[SMD] & SPAGE[SPAGE]
+  SWEB & SREPO --> SOPS & SHIDX & SHIST & SIDX
+  SWEB & SREPO --> VVALID & VCOL
+  SMD --> SPAGE & VCOL
+  SPAGE --> VVALID
+  SBLOB[SBLOB] --> SIDX
+  SAPI & SREPO --> SBLOB
+  VEXPORT[VEXPORT] --> SBLOB & SSTORE & SHIST & SIDX
+  VEXPORT --> VVALID & VCOL & VPROG & VSIG
+  VSERVER[VSERVER] --> SOPT[SOPT] & SAPI[SAPI] & SREQ[SREQ]
+  VSERVER --> SAUTH & SNTFY & SOPS & SSTORE & VSIG
+  SAPI --> SREQ & SWEB & SREPO & SOPS & SSTORE & SNTFY
+  SREQ --> SAUTH & SNTFY & SIDX & SPAGE & VCOL
+```
+
+## Server modules: differences from Python
+
+| Item        | Oberon behaviour                             |
+|-------------|----------------------------------------------|
+| pack        | stored and deflated entries only             |
+| pack CRC    | "not a ZIP" even if the object is bad too    |
+| JSON        | no NaN, Infinity, lone surrogates, BOM;      |
+|             | nesting 512 at most                          |
+| gc          | a number beyond float range stays as written |
+| gc          | a deflated entry in the archive is an error, |
+|             | the archive stays                            |
+| gc          | a stored parent or tree that cannot be read  |
+|             | is an error (Python drops what is behind it) |
+| gc          | applies a leftover .journal first            |
+| ntfy errors | text of Go; "HTTP Error N" without reason    |
+| commit page | diff lines end at LF and CR LF only; Python  |
+|             | also splits at CR, FF, U+2028 and others     |
+| file order  | names are lowered as Go does (differs for    |
+|             | U+0130 and the Greek final sigma)            |
+| Markdown    | Unicode tables of Go decide what a letter is |
+
+## Python bugs not to port
+
+Not fixed in Python (owner, 2026-12-28).
+
+| Python code            | Bug                     | Oberon    |
+|------------------------|-------------------------|-----------|
+| vcsops.collect_garbage | drops the history       | Sops:     |
+|                        | behind a stored commit  | error,    |
+|                        | or tree that cannot be  | nothing   |
+|                        | parsed, and its blobs   | removed   |
+| vcsops.collect_garbage | ignores a .journal left | Sops:     |
+|                        | by a failed recover();  | Recover   |
+|                        | a later recover() cuts  | runs      |
+|                        | the new archive         | first     |
+| vcs-server start       | a second start on a     | server.lock|
+|                        | storage in use rolls    | and port  |
+|                        | back the running push,  | probe     |
+|                        | then finds the port busy| first     |
+| vcs-server stop        | temporary files of      | private   |
+|                        | requests stay           | folder    |
+| vcs version            | takes the lock of the   | no lock   |
+|                        | working copy: exit 1    |           |
+|                        | while a command runs    |           |
+| vcs_export             | a damaged or non-object | error     |
+|                        | tree: "Exported 0       | "tree of  |
+|                        | files", exit 0          | X is      |
+|                        |                         | corrupted"|
+| vcs_export             | a signal after the      | no effect |
+|                        | rename: "nothing was    | after the |
+|                        | written", though it was | rename    |
+| vcs_export             | a HEAD entry that is    | error     |
+|                        | not UTF-8: traceback    |           |
+| vcsweb.index_page      | one damaged or deleted  | Sweb: a   |
+|                        | repository turns the    | card says |
+|                        | dashboard into an error | so; a     |
+|                        |                         | deleted   |
+|                        |                         | one is    |
+|                        |                         | left out  |
+| vcsweb pages           | a repository deleted    | not found |
+|                        | while read: error 500   |           |
+| vcsweb blob sizes,     | a missing or bad object | "?", the  |
+| blob_page              | shows as empty, its     | page says |
+|                        | size 0 B is cached      | why; not  |
+|                        |                         | cached    |
+| vcs-server --cert or   | serves plain HTTP       | exit 2    |
+| --key alone            |                         |           |
+| vcs-server push to a   | "Push body is not a     | 500,      |
+| damaged archive        | ZIP" if it still looks  | damaged   |
+|                        | like a ZIP              |           |
+| vcs-server /repos      | a folder named x.zip:   | "damaged" |
+|                        | the whole list is 500   |           |
+| vcsidx.peek            | a truncated zlib stream | corrupted |
+|                        | passes as a short file  |           |
+| vcsweb cut at 1 MB     | a cut UTF-8 character   | whole     |
+|                        | makes the file binary   | characters|
+|                        | and hides a README      |           |
+| vcsweb Markdown        | a BOM hides the first   | BOM       |
+|                        | heading                 | dropped   |
+| vcsweb.snapshot        | unreadable HEAD commit  | error     |
+|                        | or tree: an empty ZIP   |           |
+| vcsmd                  | emphasis marks inside a | URL kept  |
+|                        | link URL become tags    |           |
+| vcsmd code spans       | quadratic time on many  | linear    |
+|                        | backticks               |           |
+| vcsmd tables           | a wide head over many   | 100000    |
+|                        | short rows takes GBs    | added     |
+|                        |                         | cells at  |
+|                        |                         | most      |
+
+### vcs-server itself
+
+| Item           | Oberon behaviour                          |
+|----------------|-------------------------------------------|
+| connections    | HTTP/2 off (GODEBUG), each answer has     |
+|                | "Connection: close"                       |
+| time limits    | 30 s for headers and TLS handshake, 6 h   |
+|                | for one read or write (Python: 300 s idle)|
+| HTTP version   | HTTP/1.1 answers to 1.1 clients; no Host  |
+|                | in 1.1: 400                               |
+| answered by Go | bad or negative Content-Length, bad "%",  |
+|                | bad version: Go's text; OPTIONS *: 200    |
+| chunked body   | 411 (Python takes it as empty)            |
+| short body     | 400, nothing stored                       |
+| path           | decoded before the split: %2F separates;  |
+|                | ";x" and "#x" are not cut off             |
+| headers        | no "Server"; other order; 413 is "Request |
+|                | Entity Too Large"                         |
+| bind 0.0.0.0   | Go opens a wildcard socket, which may     |
+|                | take IPv6 too (not tried)                 |
+| stderr         | Go prints failed TLS handshakes           |
+| --manual       | beside the program, else current folder   |
+| numbers        | out of range: exit 2                      |
+| bad cert, bind | "Error: ..." and exit 1, no banner        |
+| temporary files| in a private vcs-srv-* folder (see above) |
+| second start   | refused: server.lock (see above)          |
+
+## Exporter
+
+vcs-export <repo.zip> <dir> [commit]: checks, texts, streams
+and exit codes of vcs_export.py.
+
+```mermaid
+sequenceDiagram
+  participant E as VEXPORT
+  participant S as Sstore
+  participant B as Sblob
+  E->>E: Vsig.Watch, check dir and zip
+  E->>S: OpenReadOnly (journal: temp copy)
+  E->>E: commit, tree, mkdir .dir.*.tmp
+  loop files, sorted
+    E->>B: Unpack(blob, temp, new file, Tick)
+    B-->>E: Tick(bytes): progress, FALSE on stop
+  end
+  alt no stop, no error
+    E->>E: remove empty dir, rename
+  else
+    E->>E: remove temp folder and files
+  end
+```
+
+| Item        | Difference from vcs_export.py             |
+|-------------|-------------------------------------------|
+| stop        | a flag polled per 64 KB block, per file   |
+|             | and before the rename; not while the copy |
+|             | of a journalled archive is made           |
+| OS errors   | text of Go                                |
+| ZIP errors  | of Sidx; "not a zip file" and a blob      |
+|             | CRC as Python words them                  |
+| JSON        | as the server: no NaN, BOM, UTF-16        |
+| ".." in dir | removed before links are followed (POSIX) |
+| temp files  | vcs-obj-*, vcs-raw-* (deflated entry),    |
+|             | vcs-ro-* (journal) in the system folder   |
+
+Peak memory 8 MB for a 768 MB file, stored or deflated
+(win64, 2026-12-29). The linux64 binaries were tested on
+Ubuntu 26.04, the macos64 ones never ran (NOTES.TXT).
+
+## Server flow
+
+```mermaid
+sequenceDiagram
+  participant H as Sapi
+  participant Q as Sreq
+  participant O as Sops
+  participant N as Sntfy
+  H->>Q: NewRequest, Auth, ReadBody (temp file)
+  alt push, objects
+    H->>O: OpenPack, PackProblem, CheckObjects, PackHead
+    H->>O: LockWrite (FALSE: 503)
+    H->>O: Acquire, NewPackCtx, CheckPush
+    H->>N: Prepare
+    H->>O: Fresh, Release, DropArchive
+    H->>O: Sstore.Append, UnlockWrite
+    H->>N: Send
+  else fetch, objects/sha, snapshot
+    H->>O: LockRead, fill a temp file, UnlockRead
+    H->>Q: SendFile without the lock
+  end
+  H->>Q: DropTemp
+```
+
+### Start: one server per storage
+
+```mermaid
+flowchart TD
+  A[options; -h, --gen-token and usage errors end here]
+  A --> L{"AcquireLock storage/server.lock"}
+  L -->|held| U["storage ... is in use, exit 1"]
+  L -->|other error| E["its text, exit 1"]
+  L --> P{"Net.Listen the address, close"}
+  P -->|busy| E
+  P --> O["remove the folder named in server.run"]
+  O --> N["TempDir vcs-srv-*, set TMP TEMP TMPDIR"]
+  N --> R["write server.run (tmp, rename)"]
+  R --> C["remove *.tmp, recover journals"]
+```
+
+The lock is held until the process ends; the file stays.
+The probe is for a server that takes no lock (the removed
+Python one); it does not see one on another address.
+
+### Temporary files
+
+All TempFile("") calls of the server, in every module, go
+to its private folder. server.run holds two lines: the
+folder and the storage. It is removed at the stop and on an
+error exit, together with server.run; a folder that cannot
+be removed stays named there for the next start. The next
+start removes only an absolute path to a real folder (no
+link, no junction) whose name starts with "vcs-srv-", and
+only if the second line is this storage: the server.run of
+a copied storage names the folder of the original server.
+The folder of a killed server whose storage was moved or
+renamed stays.
+
+systemd-tmpfiles removes what lies unchanged in /tmp for
+days (10 on Ubuntu 26.04): each hour the server makes and
+removes a file there, so an idle one keeps its folder.
+
+Windows cannot remove an open file. Sreq keeps the list of
+the temporaries that requests hold open (a body being
+received, an answer being sent) and the stop closes them
+(CloseTemps). Other files open in a request cut off by the
+stop can keep the folder until the next start.
+
+Windows gives a process of the SYSTEM account its own
+temporary folder and ignores TMP (GetTempPath2, not
+tried): the server then warns "temporary files stay in
+..." and a stop can leave files there.
+
+### Stop
+
+```mermaid
+flowchart TD
+  SIG[Vsig.Watch] --> ST[Stop]
+  ESC[Term.WatchEsc] --> ST
+  SRV["ServeOnSignal fails"] --> EX["Error, exit 1"]
+  ST -->|first| M[main]
+  ST -->|later| W["print writes running"]
+  M --> D[Sops.DrainWrites]
+  D --> SH["Http.Shutdown 2 s"]
+  SH --> T["CloseTemps, remove the private folder"]
+  T --> C["remove server.run and *.tmp"]
+  C --> OK["Server stopped cleanly."]
+```
+
+A certificate is loaded with Net.ListenTLS before the start.
+ServeOnSignal is not run when SIGINT is ignored at start: it
+would take the signal back.
+
+## ogo state (2026-12-27)
+
+C:\dev\ogo\bin has all rt.ogo modules needed by the client
+and the server, plus direct cross-target `ogo build`.
+
+| In rt.ogo                             | Wait for ogo       |
+|---------------------------------------|--------------------|
+| Oberon-07, STRING, GO (14: Spawn,     | none               |
+| Chan, Mutex, Error), Files (30),      |                    |
+| Strings (31), Hash (32), Arc (33),    |                    |
+| Http client and server (16, 34, 35),  |                    |
+| Json (36), Flate (37), Time (38),     |                    |
+| Os (39), Term (40), Regexp (41),      |                    |
+| Net, Io, Csv, Ini, Math, Sync, Exec,  |                    |
+| Url, Utf8, Tar, Sqlite, Signal        |                    |
+
+Notes for ogo:
+
+| Date       | Note                                      |
+|------------|-------------------------------------------|
+| 2026-12-26 | Files.ReplaceFile on Ubuntu 26.04 x86-64  |
+|            | (ext4) works: as user, mode 0640 kept; as |
+|            | root, 0604 nobody:adm kept; the new name  |
+|            | is gone. Not tried: chown refused, other  |
+|            | file systems.                             |
+| 2026-12-26 | Client rt.ogo verified (win64, linux64,   |
+|            | macos64). Minor diffs vs Python:          |
+|            | Json.Text without RawUtf8 writes 7FX raw  |
+|            | (json.dumps writes \u007f); Regexp.Match  |
+|            | negates [^...] as well as [!...]          |
+|            | (fnmatch negates [!...] only).            |
+| 2026-12-27 | Signal (with Break for Windows            |
+|            | CTRL_BREAK_EVENT), Sync, Url and Utf8     |
+|            | verified; client passes 94/94 PTEST.      |
+| 2026-12-29 | Signal.Ignore(sig) inside the OnSignal    |
+|            | callback of the same sig waits for that   |
+|            | callback: deadlock (all systems). Use one |
+|            | Watcher and Wait (VSIG.MOD).              |
+| 2026-12-29 | Server limits of Http are absolute only:  |
+|            | no idle timeout of one read or write.     |
+| 2026-12-29 | Http.Start hides an error of ServeTLS;    |
+|            | ServeOnSignal returns it, but takes a     |
+|            | SIGINT that was ignored.                  |
+| 2026-12-29 | Http has no raw request path.             |
+| 2026-12-29 | Http hides a trap of a handler: 500, no   |
+|            | text; a lock held then stays locked.      |

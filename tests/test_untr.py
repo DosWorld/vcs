@@ -19,8 +19,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tests"))
 from srvutil import start_server  # noqa: E402
+from clicmd import client  # noqa: E402
 
-CLI = str(ROOT / "vcs-cli.py")
 
 
 class Base(unittest.TestCase):
@@ -38,7 +38,7 @@ class Base(unittest.TestCase):
 
     def vcs(self, *args, cwd=None, ok=True):
         r = subprocess.run(
-            [sys.executable, CLI, *args], cwd=cwd or self.w,
+            [*client(), *args], cwd=cwd or self.w,
             capture_output=True, text=True, timeout=60,
             env=dict(os.environ, VCS_USER="alice"))
         out = r.stdout + r.stderr

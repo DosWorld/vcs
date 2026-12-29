@@ -7,3 +7,75 @@ NOTES.TXT, "Reliability rules").
 Decision 2026-12-25: the / dashboard and /manual stay
 public (as documented in MANUAL.md).
 
+Port to Oberon-07 (plan approved 2026-12-26). Translator ogo
+(C:\dev\ogo, bin/ only); its library work is listed in
+C:\dev\ogo\docs\VCSREQ.TXT. Oberon sources in src/, own Go
+halves: none (owner: libraries go to rt.ogo). Binaries in
+bin/win64, bin/linux64, bin/macos64.
+
+Decision 2026-12-29: the port replaced the Python version,
+which was removed (last state: commit e48abc74).
+
+Decision 2026-12-28: bugs found in the Python version are not
+fixed there; the Oberon version must not have them. They are
+listed in PORT.MD, "Python bugs not to port".
+
+Decision 2026-12-29: the boot/ rules of CLAUDE.md (bin/ is
+copied to boot/ as a seed) are for translator projects and
+do not apply here. Binaries are delivered in bin/ only.
+
+146. Tests lost with the Python modules (task 144): client
+     progress bar in push and pull, Esc key, signal
+     ignored at the start, INDEX cache, fsync order,
+     Windows ACL and the fallback of a file replace,
+     merge of files over 8 MB as binary.
+147. Run the tests on Linux and macOS with the recorded
+     answers (tests/*.dat, taken on Windows). Also SIGHUP.
+150. Pull and clone: smaller /fetch batches, now a broken
+     connection repeats up to 1000 objects.
+153. Compare 4, 6 and 8 streams (VCS_STREAMS) on a real push
+     from the owner's PC and adjust the default. So far: 1
+     stream 9.2 MB in 149 s (62 KB/s), 6 streams 23.5 MB in
+     58.7 s (400 KB/s); 3 big objects, 9.3 MB, in 211 s (44
+     KB/s): why no faster than 1 stream?
+155. Code review of all sources (plan approved 2026-12-29).
+     Goals: security; no deadlocks or hangs, every way out
+     ends properly and damages no data; least memory and
+     highest speed; simplify what is needlessly complex.
+     1. (done) Task 154 and every other parallel rename.
+     2. Measure before changes: time of each stage and peak
+        memory of all commands and server requests (many
+        small files, one huge, long history; 1 and 8
+        threads). Look for stages where the CPU idles while
+        time passes, as "checking objects" in 154.
+     3. Security: roles and tokens, paths and names from the
+        network and archives, zip bombs, request limits,
+        HTML in the web UI, secrets in logs, programs run.
+     4. Locks and integrity: lock order, channels, threads,
+        timeouts, every error exit. Tests: kill at each step
+        of a write, Ctrl+C, cut network, disk full, two
+        clients; fsck must pass after each.
+     5. Memory and speed: whole-file reads, copies, caches
+        without a limit, the bottlenecks of 2.
+     6. Simplify: duplicates, dead code, needless layers;
+        behaviour stays.
+     7. Report docs/REVIEW.MD: finding, severity, place, how
+        to reproduce, measurement.
+     Data loss and security holes are fixed at once, each
+     with a test; other findings go to the owner as a list
+     for approval. Then measure again, update prod and
+     C:\bin. Checks run on local copies, not on prod.
+156. <repo>.zip readable by any ZIP tool (plan approved
+     2026-12-29; before the review, 155.2 and on). Objects
+     as deflated entries (method 8, CRC-32 of the plain
+     data) instead of stored zlib streams, no recompression.
+     Protocol and client unchanged: the server gives zlib
+     streams as before. Old and mixed archives stay
+     readable; a server command converts repositories one by
+     one. Then prod: fresh copy of the storage, convert.
+157. A silent client holds a connection of the server up to
+     6 h, also without a token; 64 of them stop the server
+     (REVIEW.MD, S1). Needs a limit of silence in Http of
+     rt.ogo, then VSERVER sets it. Test: stalled bodies of
+     more clients than --max-conn, the server answers again
+     within the limit; a slow but steady upload passes.

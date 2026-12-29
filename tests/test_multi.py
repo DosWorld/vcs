@@ -18,11 +18,11 @@ import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 
-from vcsauth import token_hash  # noqa: E402
+from fixlib import token_hash  # noqa: E402
 from srvutil import start_server  # noqa: E402
+from clicmd import client  # noqa: E402
 
 TOKENS = {"alice": "tA", "bob": "tB", "carol": "tC",
           "root": "tR"}
@@ -54,7 +54,7 @@ class MultiUser(unittest.TestCase):
         env = dict(os.environ, VCS_TOKEN=TOKENS[who],
                    VCS_USER=as_user or who)
         r = subprocess.run(
-            [sys.executable, str(ROOT / "vcs-cli.py"), *args],
+            [*client(), *args],
             cwd=cwd or self.dir / who, env=env,
             capture_output=True, text=True)
         out = r.stdout + r.stderr

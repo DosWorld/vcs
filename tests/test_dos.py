@@ -17,16 +17,12 @@ import urllib.request
 import zipfile
 import zlib
 from pathlib import Path
-from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 
-import vcshist  # noqa: E402
 from srvutil import start_server  # noqa: E402
 from test_pack import obj, pack  # noqa: E402
-from vcsmd import markdown_to_html  # noqa: E402
 
 MB = 1 << 20
 
@@ -87,14 +83,6 @@ class Limits(unittest.TestCase):
         status, _ = self.post("r/push", pack({}, "0" * 300))
         self.assertEqual(status, 400)
 
-    def test_tree_bigger_than_limit_not_read(self):
-        data = zlib.compress(b'{"a": "b"' + b" " * 2000 + b"}")
-        get = lambda sha: data  # noqa: E731
-        self.assertEqual(vcshist.load_tree(get, "x"), {"a": "b"})
-        with mock.patch.object(vcshist, "META_MAX", 1000):
-            self.assertEqual(vcshist.load_tree(get, "x"), {})
-            self.assertIsNone(vcshist.load_commit(get, "x"))
-
     def test_slow_reader_does_not_block_push(self):
         sock = socket.create_connection(("127.0.0.1", self.port))
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
@@ -132,38 +120,6 @@ class Damaged(unittest.TestCase):
                 server.terminate()
                 server.wait(10)
 
-
-class Markdown(unittest.TestCase):
-    def test_placeholder_bytes_in_input(self):
-        html = markdown_to_html("a\x00 0\x00 `x` \x01 0\x01 *b*")
-        self.assertIn("<code>x</code>", html)
-        self.assertNotIn("\x00", html)
-
-    def test_linear_time(self):
-        """Twice the text takes about twice the time (a
-        quadratic parser: 4x). Best of 3 runs of each, so
-        a loaded machine slows both sizes alike."""
-        cases = (lambda n: "`a" * n,
-                 lambda n: "".join("`" * k + "x"
-                                   for k in range(1, int(n))),
-                 lambda n: "|" + "`a|" * n + "\n|-|\n",
-                 lambda n: "``" + "a`b" * n)
-        sizes = ((128 << 10, 2), (1000, 2 ** 0.5),
-                 (150000, 2), (150000, 2))
-        for case, (n, half) in zip(cases, sizes):
-            small, big = case(int(n / half)), case(n)
-            self.assertAlmostEqual(len(big) / len(small), 2,
-                                   delta=0.1)
-            times = [min(self.timed(text) for _ in range(3))
-                     for text in (small, big)]
-            self.assertLess(times[1], 3 * times[0] + 0.05,
-                            (len(big), times))
-
-    @staticmethod
-    def timed(text: str) -> float:
-        t = time.perf_counter()
-        markdown_to_html(text)
-        return time.perf_counter() - t
 
 if __name__ == "__main__":
     unittest.main()

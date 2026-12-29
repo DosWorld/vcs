@@ -14,13 +14,12 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 
 from srvutil import start_server  # noqa: E402
-from vcsauth import token_hash  # noqa: E402
+from fixlib import token_hash  # noqa: E402
+from clicmd import client  # noqa: E402
 
-CLI = str(ROOT / "vcs-cli.py")
 TOKEN = "writer-token"
 SECRET = "legacy-secret"
 CHALLENGE = 'Basic realm="vcs", charset="UTF-8"'
@@ -65,7 +64,7 @@ class BrowserLogin(unittest.TestCase):
                    VCS_USER="alice")
         for args in (("init",), ("commit", "one"),
                      ("remote", url), ("push",)):
-            subprocess.run([sys.executable, CLI, *args],
+            subprocess.run([*client(), *args],
                            cwd=work, env=env, check=True,
                            capture_output=True)
         cls.head = (work / ".myvcs" / "HEAD").read_text().strip()

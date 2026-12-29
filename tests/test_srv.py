@@ -22,11 +22,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-import vcsauth  # noqa: E402
-import vcsops  # noqa: E402
-import vcsvalid  # noqa: E402
 from srvutil import start_server  # noqa: E402
+import fixlib  # noqa: E402
 
 
 def obj(data: bytes) -> tuple[str, bytes]:
@@ -71,7 +68,7 @@ class Server(unittest.TestCase):
         users = {}
         for name, role in (("alice", "write"),
                            ("root", "admin")):
-            tok, digest = vcsauth.gen_token()
+            tok, digest = fixlib.gen_token()
             cls.tok[name] = tok
             users[name] = {"token_sha256": digest,
                            "role": role}
@@ -162,14 +159,10 @@ class ErrorAnswers(Server):
         self.assertTrue(head.startswith(b"HTTP/1.0 200 "), head)
 
 
-@unittest.skipUnless(vcsvalid.CASE_INSENSITIVE,
+@unittest.skipUnless(fixlib.CASE_INSENSITIVE,
                      "file names differ in case here")
 class CaseFold(Server):
     """Task 88: Foo and foo are one file, one lock."""
-
-    def test_one_lock(self):
-        self.assertIs(vcsops.repo_lock("Foo"),
-                      vcsops.repo_lock("foo"))
 
     def test_parallel_pushes_keep_all(self):
         packs = [pack([obj(f"{i}-{j}".encode())
@@ -242,17 +235,6 @@ class Damaged(Server):
         self.assertEqual(repos["fine"], "empty")
         (self.store / "broken.zip").unlink()
 
-    def test_spool_closed_on_error(self):
-        closed = []
-
-        def fill(spool):
-            spool.write(b"x")
-            closed.append(spool)
-            raise zipfile.BadZipFile("bad")
-        with self.assertRaises(zipfile.BadZipFile):
-            vcsops.spooled(fill)
-        self.assertTrue(closed[0].closed)
-        self.assertIsNone(vcsops.spooled(lambda s: False))
 
 class Limits(Server):
     """Task 95: a deflated pack entry and objects that
@@ -263,7 +245,7 @@ class Limits(Server):
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
         root = Path(cls.tmp.name)
-        tok, digest = vcsauth.gen_token()
+        tok, digest = fixlib.gen_token()
         cls.tok = {"alice": tok}
         (root / "users.json").write_text(json.dumps({
             "alice": {"token_sha256": digest,
@@ -291,6 +273,8 @@ class Limits(Server):
             pack([obj(b"\0" * (512 << 10))])))
 
     def test_connection_cap(self):
+        # the probe of start_server may still hold a slot
+        time.sleep(0.3)
         idle = [socket.create_connection(("127.0.0.1", self.port))
                 for _ in range(3)]
         try:

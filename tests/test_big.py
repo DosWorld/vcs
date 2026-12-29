@@ -9,7 +9,6 @@ Run: VCS_BIG=1 python -m unittest tests.test_big
 """
 import hashlib
 import os
-import re
 import subprocess
 import sys
 import tempfile
@@ -17,10 +16,11 @@ import time
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "tests"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from srvutil import start_server  # noqa: E402
+from clicmd import client  # noqa: E402
+from peakrun import run_peak  # noqa: E402
 
 MB = 1 << 20
 BIG_MB = int(os.environ.get("VCS_BIG_MB", "1024"))
@@ -41,18 +41,14 @@ def file_sha(path: Path) -> str:
 class Big(unittest.TestCase):
     def run_vcs(self, cwd, *args):
         t = time.time()
-        r = subprocess.run(
-            [sys.executable, str(ROOT / "tests" / "peakrun.py"),
-             str(ROOT / "vcs-cli.py"), *args],
-            cwd=cwd, capture_output=True, text=True,
+        code, out, peak = run_peak(
+            [*client(), *args], cwd=cwd,
             env=dict(os.environ, VCS_USER="u"))
         took = time.time() - t
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        peak = int(re.search(r"\[peak MB: (\d+)\]",
-                             r.stderr).group(1))
+        self.assertEqual(code, 0, out)
         print(f"  {args[0]:8} {took:7.1f} s {peak:5} MB")
         self.assertLess(peak, PEAK_LIMIT_MB, args)
-        return r.stdout
+        return out
 
     def test_big(self):
         with tempfile.TemporaryDirectory() as tmp:
