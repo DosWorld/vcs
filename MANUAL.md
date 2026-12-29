@@ -3,8 +3,8 @@
 ## 1. Overview & Architecture
 
 `vcs` is a lightweight, zero-dependency, cross-platform version
-control system written in pure Python (3.9 or newer, standard
-library only). It consists of two
+control system written in Oberon-07 and delivered as native
+binaries: nothing else has to be installed. It consists of two
 standalone executables:
 * **`vcs` (Client):** Manages local project snapshots, computes
   line-by-line diffs, tracks file changes without a staging area,
@@ -87,38 +87,77 @@ standalone executables:
 
 ## 2. Installation
 
-The client is `vcs-cli.py` and the server is `vcs-server.py`;
-both import the other `vcs*.py` modules (for example
-`vcsrepo.py`, `vcsstore.py`, `vcsops.py`, `vcsweb.py`), so keep
-all `*.py` files in one folder. Python 3.9 or newer is needed
-(standard library only). Below, `vcs` and `vcs-server` stand
-for these two scripts.
+Each program is one file that needs nothing else: `vcs` (the
+client), `vcs-server` and `vcs-export` (writes the files of a
+commit from a server archive, see docs/ADMIN.md). Built copies
+are in `bin/linux64/`, `bin/macos64/` and `bin/win64/` (there
+with `.exe`). All are x86-64 (`amd64`); the `bin/macos64/` ones
+have not been tried on a Mac yet. To install is to copy the
+binary. The server also reads `MANUAL.md` (the `/manual` page)
+from the folder of its binary.
 
 ### macOS & Linux
-1. Copy the files to one folder and put the wrapper `vcs.sh`
-   into your `PATH` as `vcs`:
+1. Copy the client into a folder of your `PATH` (on macOS take
+   the files of `bin/macos64/`):
    ```bash
-   mkdir -p ~/vcs ~/bin
-   cp *.py MANUAL.md ~/vcs/
-   cp vcs.sh ~/bin/vcs && chmod +x ~/bin/vcs
+   mkdir -p ~/bin
+   cp bin/linux64/vcs ~/bin/
+   chmod +x ~/bin/vcs
    ```
-   `vcs.sh` runs `~/vcs/vcs-cli.py`; edit the path if the files
-   are elsewhere.
-2. Start the server with `python3 ~/vcs/vcs-server.py`.
+2. Copy the server with the manual:
+   ```bash
+   sudo mkdir -p /opt/vcs
+   sudo cp bin/linux64/vcs-server MANUAL.md /opt/vcs/
+   sudo chmod +x /opt/vcs/vcs-server
+   ```
 
 ### Windows
-1. Copy all `*.py` files, `MANUAL.md` and `vcs.cmd` into one
-   folder (e.g. `C:\dev\vcs`) and add it to the **Path**
-   environment variable.
-2. `vcs.cmd` runs `c:\dev\vcs\vcs-cli.py` in a UTF-8 console;
-   edit its `set VCS=` line if the folder differs.
-3. Start the server with `python C:\dev\vcs\vcs-server.py`.
+1. Copy the programs to a folder outside the working copy of
+   the `vcs` project (a running `.exe` cannot be replaced, so a
+   `pull` there would fail) and add it to the **Path**
+   environment variable:
+   ```bat
+   mkdir C:\bin
+   copy bin\win64\vcs.exe C:\bin\
+   copy bin\win64\vcs-export.exe C:\bin\
+   ```
+2. Copy `bin\win64\vcs-server.exe` and `MANUAL.md` to a folder
+   of their own:
+   ```bat
+   mkdir C:\vcs-server
+   copy bin\win64\vcs-server.exe C:\vcs-server\
+   copy MANUAL.md C:\vcs-server\
+   ```
+
+### Linux service (systemd)
+`/etc/systemd/system/vcs.service`:
+
+```
+[Unit]
+Description=vcs-server
+After=network.target
+
+[Service]
+User=vcs
+WorkingDirectory=/srv/vcs
+Environment=TMPDIR=/var/tmp
+ExecStart=/opt/vcs/vcs-server -p 42000 \
+    -s /srv/vcs/storage -u /srv/vcs/users.json
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Keep the `Environment=TMPDIR=/var/tmp` line: request bodies are
+spooled to the temporary folder, and `/tmp` is often a `tmpfs`
+in memory, where a large push fails with "No space left on
+device". A push needs about its size there, up to `--max-body`,
+for each push running at once.
 
 ### Upgrade
-Copy every `*.py` file (and `MANUAL.md`) again, not only the
-changed ones: new versions add modules (e.g. `vcsprog.py`,
-`vcsntfy.py`), and without them a tool or a feature fails.
-Then check the version with `vcs version`.
+Replace the binary (the server: also `MANUAL.md`) and restart
+the server. Then check the client with `vcs version`.
 
 ---
 
@@ -133,8 +172,9 @@ are created automatically on the first `vcs push`.
   listens on.
 * `-s`, `--storage` (default `./server_storage`): Directory where
   `<repo>.zip` files are stored.
-* `-m`, `--manual` (default `./MANUAL.md`): Path to `MANUAL.md`
-  rendered on the `/manual` web page.
+* `-m`, `--manual` (default: `MANUAL.md` beside the program,
+  else in the current folder): Path of the manual rendered on
+  the `/manual` web page.
 * `-b`, `--bind` (default `0.0.0.0`): Network interface to bind
   to (`0.0.0.0` allows LAN access).
 * `-t`, `--token` (default: disabled): Optional Bearer
@@ -159,7 +199,8 @@ are created automatically on the first `vcs push`.
   than the request body.
 * `--max-conn` (default `64`): Connections served at once.
   More get `503` at once (over TLS they are closed); clients
-  retry.
+  retry. One `vcs push` opens up to `VCS_STREAMS` (6)
+  connections; with fewer free it uses fewer.
 * `--cert` (default: none): TLS certificate file (PEM). Enables
   HTTPS when used together with `--key`.
 * `--key` (default: none): TLS private key file (PEM).
@@ -278,6 +319,30 @@ users can be added without a restart.
 
 ## 4. Client Reference (`vcs`)
 
+### Which Working Copy
+
+`vcs` looks for `.myvcs/` in the current folder, then in each
+parent folder up to the root of the volume; the nearest one
+wins, and its folder is the root of the working copy. A damaged
+one is reported; the search does not go past it. All commands
+work on the whole copy and show paths from its root, except:
+
+* `commit` and `clean` take only the current folder and the
+  folders below it (at the root: everything);
+* `init` and `clone` act in the current folder, also inside a
+  working copy (a relative `clone` directory starts there).
+
+The environment variable `VCS_CEILING` names a folder where the
+search stops: neither it nor its parents are looked at (the
+current folder always is).
+
+`repos` uses the token of the copy it is run in. Inside
+`.myvcs/` the commands are refused. `commit` and `clean` are
+also refused in an ignored folder (see section 5; even if it
+holds tracked files) and in a folder reached through a link or
+junction. Parents are taken from the path as given: a link that
+leads into a copy from outside does not find that copy.
+
 ### Setup & Remote Management
 
 * `vcs init`: Creates a hidden `.myvcs/` directory in the current
@@ -298,7 +363,9 @@ users can be added without a restart.
   login name. Must match your user name on a server with a users
   file.
 * `vcs repos <server_url>`: Lists all `.zip` repositories
-  available on the server.
+  available on the server. The token saved in
+  `.myvcs/config.json` is sent only to the server of the remote
+  (same scheme, host and port); for another one set `VCS_TOKEN`.
 * `vcs clone [--token <t>] <url> [dir]`: Clones a repository
   from the server into a new folder and checks out `HEAD`. Rolls
   back `.myvcs/` and the empty directory if the clone fails. On a
@@ -322,7 +389,11 @@ characters (unique among the commits; a tag wins).
   <path> differs`.
 * `vcs commit [-m] "<message>"`: Saves the current workspace
   snapshot as a new commit. Defaults to `"Update"`; empty
-  messages also become `"Update"`.
+  messages also become `"Update"`. Started in a subfolder, it
+  takes the new, changed and deleted files of that folder only;
+  everything outside stays as in `HEAD` (in the first commit:
+  is left out) and is not stored. A file of `HEAD` that became a
+  folder on the way to the current one is removed.
 * `vcs log [--oneline] [--stat] [--reverse]`: Prints commit
   history from oldest to newest, so the latest commit is right
   above the prompt (`hash`, date, author, message); `--reverse`
@@ -342,7 +413,9 @@ characters (unique among the commits; a tag wins).
   commit's tree, deleting tracked files not present there
   (untracked files are kept, see *No Staging Area*). Empty
   directories are removed, but directories present in the target
-  tree are preserved.
+  tree are preserved. Started in a subfolder, `reset --hard`
+  (like `checkout`, `undo` and `pull`) still rewrites the
+  **whole** working copy.
 * `vcs checkout [-f] <commit>`: Restores workspace files to a
   specific commit and removes empty
   folders. Refuses to run over uncommitted changes (changed or
@@ -368,15 +441,28 @@ after SIGTERM, 149 after Ctrl+Break).
 ### Sync & Maintenance
 
 * `vcs push [--force] [--dry-run]`: Uploads the missing objects
-  reachable from `HEAD` in packs of about 64 MB (`VCS_PACK_MB`
-  environment variable): all packs but the last go to
-  `/<repo>/objects`, which stores objects without moving the
-  server `HEAD`; the last one carries `HEAD`. Packs are built in
-  a temp file, so memory does not grow with their size; each
-  request is retried 3 times on network errors, and an
-  interrupted push resumes: a rerun sends only objects the server
-  lacks. Fails if remote `HEAD` is ahead unless `--force` (`-f`)
-  is passed (overwriting remote history needs the `admin`
+  reachable from `HEAD` in packs, several at a time.
+  - `VCS_STREAMS` (environment variable): uploads at once, 1 to
+    16, default 6; another value counts as 6. `1` sends the
+    packs one after another. More streams help where one
+    connection is slow.
+  - A pack holds whole objects; its size is the total divided
+    by the streams, from 1 to 8 MB. `VCS_PACK_MB` sets the size
+    instead. Under 1 MB a push is one request.
+  - Packs go to `/<repo>/objects`, which stores objects without
+    moving the server `HEAD`. With several streams a last small
+    request carries `HEAD` alone, after all packs are stored;
+    with one stream the last pack carries it.
+  - Packs are built in temp files (at most one per stream), so
+    memory does not grow with their size.
+  - Each request is tried 3 times on network errors. A pack
+    that still fails while other streams run goes back to them,
+    with one stream fewer. When the last stream fails, or the
+    server refuses a pack, all streams stop. A rerun sends only
+    the objects the server lacks.
+
+  The push fails if remote `HEAD` is ahead unless `--force`
+  (`-f`) is passed (overwriting remote history needs the `admin`
   role). `--dry-run` reports how many objects would be sent
   without uploading. Validates the local commit chain before
   sending.
@@ -388,7 +474,10 @@ after SIGTERM, 149 after Ctrl+Break).
   commits, rebases the local commits on top of remote `HEAD` with
   a three-way file merge. Refuses to run over uncommitted
   changes or an untracked file in the way of a pulled file
-  (commit or move it); other untracked files stay. `--dry-run`
+  (commit or move it); other untracked files stay. This holds
+  for the whole copy, also after a `commit` made in a
+  subfolder: commit or discard the changes outside it too.
+  `--dry-run`
   reports how many objects would be downloaded. Does not update
   `HEAD` if any objects are missing or the archive is invalid.
 * `vcs pull --continue`: After fixing conflict markers, records
@@ -412,9 +501,10 @@ after SIGTERM, 149 after Ctrl+Break).
   is read once, by blocks), and that tree paths are safe. A
   missing commit ends only its own history walk; the others
   are still checked. Exits non-zero if problems are found.
-* `vcs clean [-f]`: Lists untracked files. With `-f`, deletes
-  them and removes empty directories (preserving directories
-  present in `HEAD`).
+* `vcs clean [-f]`: Lists untracked files of the current folder
+  and below. With `-f`, deletes them and removes the empty
+  directories below the current one (preserving directories
+  present in `HEAD`); the current folder itself stays.
 
 ### Progress Bar
 
@@ -449,7 +539,7 @@ Reading the working copy (also `status`, `diff`, and before
 `pull` or `checkout`) shows `listing files`, then `scanning
 working copy` for files that have to be read. `saving objects
 to disk` appears while new objects are flushed. `fsck` and
-`vcs_export.py` have a bar of their own.
+`vcs-export` have a bar of their own.
 
 Scanning, checking objects and copying files also show the MB
 processed and the speed if the line is wide enough for them
@@ -678,7 +768,7 @@ The dashboard, `/manual`, `/repo/<name>`, `/blob/...`, and
   server and `https://` remotes when the network is not trusted.
 * **`gc --dry-run` is a no-op notice.** Server-side garbage
   collection is not simulated in dry-run mode.
-* **Large repositories.** Push sends packs of about 64 MB, pull
+* **Large repositories.** Push sends packs of 1 to 8 MB, pull
   fetches batches of 1000 objects, both show progress bars
   or print a line per pack/batch; a single file must fit in
   the server `--max-body` limit (4 GB by default).

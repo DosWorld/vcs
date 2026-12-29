@@ -1,3 +1,38 @@
+2026-12-29 [155] diff of rewritten files takes 6 to 9 times less memory.
+2026-12-29 [155] Review of the server: no requests of web pages, less memory for JSON, page policy, no paths in errors.
+2026-12-29 [155] Review: token only to the remote, control characters escaped, Ctrl+C never waits for output.
+2026-12-29 [155] Review: gc checks the server answer, no .myvcs in subfolders of a tree, fsync errors stop the command.
+2026-12-29 [154] Fast clone of many small files: renames go one at a time.
+2026-12-29 [145] Push uploads packs in parallel.
+2026-12-29 [152] clean keeps empty folders inside ignored ones.
+2026-12-29 [151] clean keeps tracked files renamed in case only.
+2026-12-29 [149] .myvcs in parents; commit, clean stay local.
+2026-12-29 [148] A push pack slower than 5 minutes no longer fails.
+2026-12-29 [144] Python version removed: the binaries replace it.
+2026-12-29 [143] A folder named x.zip no longer fails /repos.
+2026-12-29 [143] Oberon vcs-server: one server per storage.
+2026-12-29 [142] Oberon vcs version works without the lock.
+2026-12-29 [141] Oberon vcs-server: private temporary folder.
+2026-12-29 [136] Oberon offline exporter vcs-export.
+2026-12-29 [135] Oberon vcs-server, STEST.PY, two builds.
+2026-12-29 [137] Stop signals: one watcher, no deadlock.
+2026-12-29 [134] Oberon Markdown renderer and web UI pages.
+2026-12-29 [140] Oberon: index of an unreadable archive not kept.
+2026-12-28 [133] Oberon server locks, push checks, gc, auth, ntfy.
+2026-12-27 [132] Oberon server history walk and .zip.idx cache.
+2026-12-27 [131] Oberon server ZIP index, append, and journal.
+2026-12-27 [130] Oberon progress bar and signals (94/94 pass).
+2026-12-27 [refactor] Drop chunked records; use rt.ogo Json.
+2026-12-27 [129] Oberon 3-way merge and pull rebase (90 pass).
+2026-12-27 [128] Oberon client commands and Myers diff (81 pass).
+2026-12-26 [127] Oberon client core: store, config, scan, net.
+2026-12-26 [126] Client rt.ogo modules verified in test_ob7.
+2026-12-26 [docs] Port paused: docs/RESUME.TXT.
+2026-12-26 [docs] Requirements for rt.ogo: ogo/docs/REQ1.TXT.
+2026-12-26 [docs] Port: no own Go halves, libraries go to rt.ogo.
+2026-12-26 [docs] PORT.MD: state of ogo, ReplaceFile on Linux.
+2026-12-26 [125] Client tests run against a binary; PTEST.PY.
+2026-12-26 [124] Oberon port: build for win64, linux64, macos64.
 2026-12-26 [123] A cut /fetch answer is retried as a network error.
 2026-12-25 [122] clone --token: token saved to the new clone.
 2026-12-25 [121] Progress by phases: download, check, copy.

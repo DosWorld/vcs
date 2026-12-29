@@ -1,8 +1,8 @@
 # vcs
 
 A lightweight, zero-dependency, Git-like version control system
-in pure Python (3.9+, standard library only), made for small
-teams (1-3 developers).
+written in Oberon-07, made for small teams (1-3 developers).
+It comes as native binaries: nothing else has to be installed.
 
 ## Disclaimer
 
@@ -18,8 +18,8 @@ It consists of two tools:
 
 ## Key Features
 
-* **Zero dependencies:** pure Python 3.9+ standard library on
-  Linux, macOS and Windows.
+* **Zero dependencies:** one binary per program for Linux,
+  macOS and Windows (x86-64; macOS not yet tried).
 * **No staging area:** `status`, `diff` and `commit` scan the
   workspace directly; no `git add`. Untracked files (not in
   `HEAD`) are kept by `checkout`, `pull` and `reset --hard`, as
@@ -36,8 +36,9 @@ It consists of two tools:
   their SHA-256 hash; an interrupted checkout, pull or reset is
   finished by the next command. Ctrl+C cancels at once, without
   a traceback.
-* **Reliable sync:** large pushes go in packs of about 64 MB,
-  pulls in batches through a temp file; network errors and busy
+* **Reliable sync:** large pushes go in packs of 1 to 8 MB,
+  6 at a time (`VCS_STREAMS`), pulls in batches through a
+  temp file; network errors and busy
   servers (502/503/504) are retried, interrupted transfers
   resume.
 * **Server limits:** `--max-body`, `--max-unpacked` and
@@ -52,9 +53,12 @@ It consists of two tools:
 
 ## Installation
 
-Keep all `*.py` files of the project in one folder (Python
-3.9+). Wrappers: `vcs.sh` (macOS, Linux), `vcs.cmd` (Windows).
-Steps and upgrade: MANUAL.md, section 2.
+Copy the binary for your system from `bin/linux64/`,
+`bin/macos64/` or `bin/win64/`: `vcs` (client), `vcs-server`
+(with `MANUAL.md` beside it) and `vcs-export`. Upgrade: replace
+the binary, restart the server. Steps and a Linux systemd unit:
+MANUAL.md, section 2. The programs are built from `src/`
+(docs/PORT.MD).
 
 ## Quick Start
 
