@@ -1,13 +1,14 @@
 MODULE Vserver;
 
 (* Entry point of vcs-server: the options, the start with its
-   banner, and the graceful stop. One server per storage: it
-   holds <storage>/server.lock and keeps its temporary files in
-   a folder of its own, named in <storage>/server.run. *)
+   banner, the graceful stop and the run of --convert. One
+   server per storage: it holds <storage>/server.lock and
+   keeps its temporary files in a folder of its own, named in
+   <storage>/server.run. *)
 
-IMPORT Files, GO, Http, Net, Os, Sapi, Sauth, Sblob, Signal,
-  Sntfy, Sops, Sopt, Sreq, Sstore, Strings, Sync, Term, Time,
-  Vcol, Vsig, Vvalid;
+IMPORT Files, GO, Http, Net, Os, Sapi, Sauth, Sblob, Sconv,
+  Signal, Sntfy, Sops, Sopt, Sreq, Sstore, Strings, Sync, Term,
+  Time, Vcol, Vsig, Vvalid;
 
 CONST
   HeaderTimeoutMs = 30000;
@@ -395,38 +396,78 @@ BEGIN
   GO.Spawn(KeepPrivate)
 END MakePrivate;
 
-PROCEDURE Prepare(o: Sopt.Options): Sreq.Config;
+PROCEDURE StoragePath(o: Sopt.Options): STRING;
 
   VAR
-    c: Sreq.Config;
+    s: STRING;
+
+BEGIN
+  IF o.hasStorage THEN
+    s := Resolve(o.storage)
+  ELSE
+    s := Resolve("server_storage")
+  END;
+  RETURN s
+END StoragePath;
+
+(* The storage is locked: make the private folder, remove
+   what killed runs left and undo interrupted writes. *)
+
+PROCEDURE OpenStorage(storage: STRING);
+
+  VAR
     fixed: Vcol.StrList;
-    users, problem: STRING;
     i: INTEGER;
     err: GO.Error;
 
 BEGIN
-  NEW(c);
-  IF o.hasStorage THEN
-    c.storage := Resolve(o.storage)
-  ELSE
-    c.storage := Resolve("server_storage")
+  record := Files.Join(storage, RunName);
+  RemoveLeftFolder(storage);
+  MakePrivate(storage);
+  CleanStaleTemps(storage);
+  fixed := Sstore.RecoverAll(storage, err);
+  FOR i := 0 TO Vcol.ListLen(fixed) - 1 DO
+    PrintLn("Recovered interrupted write: " + Files.Base(Vcol.
+      ListGet(fixed, i)))
   END;
+  Check(err)
+END OpenStorage;
+
+PROCEDURE Convert(o: Sopt.Options);
+
+  VAR
+    storage: STRING;
+    code: INTEGER;
+
+BEGIN
+  storage := StoragePath(o);
+  IF ~Files.IsDir(storage) THEN
+    Die("no storage directory " + storage)
+  END;
+  LockStorage(storage);
+  OpenStorage(storage);
+  code := Sconv.Run(storage, o.names);
+  DropPrivate;
+  Os.Exit(code)
+END Convert;
+
+PROCEDURE Prepare(o: Sopt.Options): Sreq.Config;
+
+  VAR
+    c: Sreq.Config;
+    users, problem: STRING;
+    err: GO.Error;
+
+BEGIN
+  NEW(c);
+  c.storage := StoragePath(o);
   err := Files.MakeDirAll(c.storage);
   Check(err);
   c.storage := Resolve(c.storage);
   (* nothing in the storage is touched before these two *)
   LockStorage(c.storage);
   ProbeAddress(Address(o));
-  record := Files.Join(c.storage, RunName);
-  RemoveLeftFolder(c.storage);
-  MakePrivate(c.storage);
-  CleanStaleTemps(c.storage);
-  fixed := Sstore.RecoverAll(c.storage, err);
-  FOR i := 0 TO Vcol.ListLen(fixed) - 1 DO
-    PrintLn("Recovered interrupted write: " + Files.Base(Vcol.
-      ListGet(fixed, i)))
-  END;
-  Check(err);
+  OpenStorage(c.storage);
   IF o.hasManual THEN
     c.manual := Resolve(o.manual)
   ELSE
@@ -562,6 +603,8 @@ BEGIN
     Check(err);
     PrintLn("token:        " + token);
     PrintLn("token_sha256: " + digest)
+  ELSIF o.convert THEN
+    Convert(o)
   ELSE
     IF (o.cert = "") # (o.key = "") THEN
       Sopt.Fail("--cert and --key must be given together")

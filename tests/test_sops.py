@@ -38,8 +38,8 @@ gold = fixlib.Gold("sops")
 
 _SOPS_MOD = """MODULE SopsTest;
 
-IMPORT Files, GO, Json, Os, Sauth, Shist, Sidx, Sntfy, Sops,
-  Sstore, Strings, Vcol, Vvalid;
+IMPORT Files, GO, Json, Os, Sauth, Sblob, Shist, Sidx, Sntfy,
+  Sops, Sstore, Strings, Vcol, Vvalid;
 
 TYPE
   Worker = POINTER TO WorkerDesc;
@@ -502,7 +502,7 @@ VAR data: STRING; found: BOOLEAN; err: GO.Error;
   names: Vcol.StrList;
 BEGIN
   names := Sidx.ObjectNames(a.z);
-  Sidx.ReadObjectSmall(a.z, Vcol.ListGet(names, 0), 1000000,
+  Sblob.ReadObjectSmall(a.z, Vcol.ListGet(names, 0), 1000000,
     data, found, err);
   Must((err = NIL) & found, msg)
 END Readable;

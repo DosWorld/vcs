@@ -4,7 +4,7 @@ MODULE Sopt;
    --port 1, --port=1, -p 1, -p=1, -p1 and unique prefixes of
    long names. Bad usage: a message on stderr, exit 2. *)
 
-IMPORT GO, Os, Regexp, Strings;
+IMPORT GO, Os, Regexp, Strings, Vcol;
 
 CONST
   PortO = 0;
@@ -23,8 +23,9 @@ CONST
   GenTokenO = 12;
   NoAuthorO = 13;
   PublicUiO = 14;
-  HelpO = 15;
-  Count = 16;
+  ConvertO = 15;
+  HelpO = 16;
+  Count = 17;
   DefaultPort = 42000;
   PortMax = 65535;
   (* MB: the byte count must stay an integer *)
@@ -38,7 +39,9 @@ TYPE
       *: STRING;
     (* given, even with an empty value *)
     hasStorage*, hasManual*, hasUsers*, hasNotify*: BOOLEAN;
-    genToken*, noAuthorCheck*, publicUi*: BOOLEAN
+    genToken*, noAuthorCheck*, publicUi*, convert*: BOOLEAN;
+    (* arguments of no option: the repositories to convert *)
+    names*: Vcol.StrList
   END;
 
 VAR
@@ -67,6 +70,7 @@ BEGIN
   Strings.Add(sb, "                  [--max-unpacked N] ");
   Line(sb, "[--max-conn N] [--notify FILE]");
   Line(sb, "                  [--cert CERT] [--key KEY]");
+  Line(sb, "                  [--convert [NAME ...]]");
   RETURN Strings.Text(sb)
 END Usage;
 
@@ -126,6 +130,12 @@ BEGIN
   Line(sb, "                    ntfy)");
   Line(sb, "  --cert CERT       TLS certificate file (PEM)");
   Line(sb, "  --key KEY         TLS private key file (PEM)");
+  Line(sb,
+    "  --convert         Make the repositories NAME (default:");
+  Line(sb,
+    "                    all) of --storage readable by ZIP");
+  Line(sb,
+    "                    tools, then exit; no server may run");
   Os.WriteStdout(Strings.Text(sb));
   Os.Exit(0)
 END Help;
@@ -260,6 +270,8 @@ BEGIN
     o.noAuthorCheck := TRUE
   ELSIF k = PublicUiO THEN
     o.publicUi := TRUE
+  ELSIF k = ConvertO THEN
+    o.convert := TRUE
   ELSE
     Help
   END
@@ -310,6 +322,7 @@ PROCEDURE Parse*(): Options;
     o: Options;
     i, n, k: INTEGER;
     a, value, rest: STRING;
+    loose: Vcol.StrList;
     has: BOOLEAN;
 
 BEGIN
@@ -320,6 +333,8 @@ BEGIN
   o.maxUnpacked := 16384;
   o.maxConn := 64;
   rest := "";
+  o.names := Vcol.NewList();
+  loose := Vcol.NewList();
   n := Os.ArgCount();
   i := 1;
   WHILE i <= n DO
@@ -328,10 +343,12 @@ BEGIN
     IF a = "--" THEN
       WHILE i < n DO
         INC(i);
-        rest := rest + " " + Os.Arg(i)
+        rest := rest + " " + Os.Arg(i);
+        Vcol.ListAdd(loose, Os.Arg(i))
       END
     ELSIF k < 0 THEN
-      rest := rest + " " + a
+      rest := rest + " " + a;
+      Vcol.ListAdd(loose, a)
     ELSIF k >= GenTokenO THEN
       IF has THEN
         Fail("argument " + Title(k) +
@@ -351,7 +368,16 @@ BEGIN
     END;
     INC(i)
   END;
-  IF rest # "" THEN
+  IF o.convert THEN
+    (* a name is no option *)
+    FOR i := 0 TO Vcol.ListLen(loose) - 1 DO
+      a := Vcol.ListGet(loose, i);
+      IF Strings.HasPrefix(a, "-") THEN
+        Fail("unrecognized arguments: " + a)
+      END
+    END;
+    o.names := loose
+  ELSIF rest # "" THEN
     Fail("unrecognized arguments:" + rest)
   END;
   RETURN o
@@ -384,6 +410,7 @@ BEGIN
   Name(GenTokenO, "--gen-token", "");
   Name(NoAuthorO, "--no-author-check", "");
   Name(PublicUiO, "--public-ui", "");
+  Name(ConvertO, "--convert", "");
   Name(HelpO, "--help", "-h");
   number := Regexp.Compile("-[0-9]+|-[0-9]*[.][0-9]+", err);
   ASSERT(err = NIL)

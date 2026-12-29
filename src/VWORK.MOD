@@ -3,8 +3,8 @@ MODULE Vwork;
 (* Working copy updates: Materialize, ResumeMaterialize,
    RequireClean, RequireNoRebase, CleanupEmptyDirs. *)
 
-IMPORT Files, GO, Json, Strings, Vcol, Vprog, Vscan, Vsig, Vstore
-  , Vvalid;
+IMPORT Files, GO, Json, Regexp, Strings, Vcol, Vprog, Vscan, Vsig
+  , Vstore, Vvalid;
 
 TYPE
   CopyJob = POINTER TO CopyJobDesc;
@@ -21,6 +21,9 @@ TYPE
     aborted: BOOLEAN;
     mu: GO.Mutex
   END;
+
+VAR
+  copyRx, oldRx: Regexp.Regexp;
 
 PROCEDURE RequireNoRebase*;
 BEGIN
@@ -585,6 +588,75 @@ BEGIN
   END
 END ParseTarget;
 
+(* The folder of a tree path with its "/", "" for the root. *)
+
+PROCEDURE FolderOf(path: STRING): STRING;
+
+  VAR
+    n: INTEGER;
+
+BEGIN
+  n := LEN(path);
+  WHILE (n > 0) & (path[n - 1] # "/") DO
+    DEC(n)
+  END;
+  RETURN Strings.Slice(path, 0, n)
+END FolderOf;
+
+(* Remove the copies .<name>.<pid>.<n>.tmp that a killed
+   checkout left beside the files of tree, and what Windows
+   left of a replaced one, <name>~RF<hex>.TMP. *)
+
+PROCEDURE RemoveCopies(tree: Vcol.Map);
+
+  VAR
+    dirs: Vcol.Map;
+    keys: Vcol.StrList;
+    c: Vcol.Cursor;
+    lst: Files.List;
+    dir, nm: STRING;
+    i, j, n, dots: INTEGER;
+    err: GO.Error;
+
+BEGIN
+  dirs := Vcol.NewMap();
+  IF Vcol.First(tree, c) THEN
+    REPEAT
+      Vcol.PutSet(dirs, FolderOf(Vcol.CurKey(c)))
+    UNTIL ~Vcol.Next(c)
+  END;
+  keys := Vcol.SortedKeys(dirs);
+  FOR i := 0 TO Vcol.ListLen(keys) - 1 DO
+    dir := Vcol.ListGet(keys, i);
+    lst := Files.ListDir("./" + dir, err);
+    IF err = NIL THEN
+      FOR j := 0 TO Files.Count(lst) - 1 DO
+        nm := Files.EntryName(lst, j);
+        IF Regexp.FullMatch(oldRx, nm) THEN
+          IF Vcol.Has(tree, dir + Strings.Slice(nm, 0, Strings.
+            FindLast(nm, "~"))) THEN
+            err := Files.Remove(dir + nm)
+          END
+        ELSIF Regexp.FullMatch(copyRx, nm) & ~Files.EntryIsDir(
+          lst, j) THEN
+          (* the name between the first dot and the last three *)
+          n := LEN(nm);
+          dots := 0;
+          WHILE dots < 3 DO
+            DEC(n);
+            IF nm[n] = "." THEN
+              INC(dots)
+            END
+          END;
+          IF Vcol.Has(tree, dir + Strings.Slice(nm, 1, n)) THEN
+            err := Files.Remove(dir + nm)
+          END
+        END
+      END
+    END
+  END
+END RemoveCopies;
+
 PROCEDURE ResumeMaterialize*;
 
   VAR
@@ -637,9 +709,24 @@ BEGIN
           Slice(Vstore.GetHead(), 0, 8) + ").", changed)
       END;
       Vstore.PrintLn("Finishing an interrupted checkout...");
-      Materialize(tree, head, hasHead, current, TRUE)
+      Materialize(tree, head, hasHead, current, TRUE);
+      RemoveCopies(tree)
     END
   END
 END ResumeMaterialize;
 
+PROCEDURE InitRx;
+
+  VAR
+    err: GO.Error;
+
+BEGIN
+  copyRx := Regexp.Compile("\..+\.[0-9]+\.[0-9]+\.tmp", err);
+  ASSERT(err = NIL);
+  oldRx := Regexp.Compile(".+~RF[0-9a-f]+\.TMP", err);
+  ASSERT(err = NIL)
+END InitRx;
+
+BEGIN
+  InitRx
 END Vwork.

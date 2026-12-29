@@ -457,6 +457,47 @@ needed to roll back an interrupted push.
 rebuilds it from the archive (a large history takes
 a while on the first web page of the repository).
 
+The plain files of all objects can be taken out with any
+ZIP tool; their names are their SHA-256.
+
+### Convert archives of an older server
+
+Archives made before task 156 keep objects as stored zlib
+streams, which ZIP tools cannot read. The server still reads
+them and `gc` rewrites the one it collects. To convert all:
+
+1. Stop the server.
+2. Copy the storage directory (the way back).
+3. `vcs-server -s <storage> --convert` (or name the
+   repositories: `--convert proj docs`), as the user the
+   server runs as.
+4. Start the server.
+
+```
+proj: converted, 214 objects, 1048576 -> 1049860 bytes
+docs: already converted
+Total: 1 converted, 1 already converted, 0 failed
+```
+
+* A repository that fails (damaged object, trailing bytes
+  after a zlib stream, not a ZIP, no space) is reported and
+  left as it was; the others are converted; exit code 1.
+* Interrupted pushes are rolled back first, as at a start.
+* Before each repository the space for the new archive is
+  taken on disk (the old size and a little more), so a full
+  disk stops it early. `VCS_CONVERT_MAX` (bytes) refuses
+  larger ones.
+* A killed run can be repeated: finished repositories are
+  skipped, a left temporary file is removed.
+* It may be run again any time; it changes nothing in a
+  converted repository. It does not look for damage there
+  (`gc` or a clone does).
+
+Way back: stop the server, put the copy of the storage back
+and start the old server. An old server cannot serve
+converted archives (clients get broken objects): without the
+copy, keep the new one.
+
 ### Restore
 
 Stop the server, put `<name>.zip` back and start

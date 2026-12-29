@@ -20,7 +20,7 @@ Process
   version was removed; its last state is commit
   e48abc74. Python remains for the tests and tools/.
 - Tests: python -m unittest discover -s tests
-  (261 tests; about 1 min when the files are split
+  (330 tests; 3 min when the files are split
   into 6 parallel runs, the timing tests test_prog
   and test_sig after them). One mode: the binaries
   of bin/<platform>; VCS_BIN, VCS_SRV_BIN and
@@ -812,3 +812,21 @@ Parallel renames (task 154)
 - So Vstore.Rename and Vstore.ReplaceFile hold a mutex; use
   them, not Files.Rename, in threads.
 - Clone of 500 files of 1 KB: 15.3 s before, 0.8 s now.
+
+Archive format (task 156)
+-------------------------
+- Entry and reading rules: PORT.MD, "Archive entry".
+- Extra field 0x7A76 is ours (0x5356 is taken by AOS/VS).
+  Sidx reads it; Sstore writes it; Sblob uses it.
+- Every write of an object goes through Sstore.WriteObject.
+  Only a push skips the check there (checked by Sops).
+- rt.ogo has no free-space call: --convert takes the space
+  by writing zeros. VCS_CONVERT_MAX is the test's limit.
+- A wrong end of a zlib stream cannot be told in one pass
+  (flate reads ahead through bufio), hence Sblob.Measure.
+- tests/test_zipf.py: VCS_OLD_SRV=<absolute path of a
+  server before 156> adds the old-server conversion test.
+- Server files are replaced by Sidx.MoveOver: ReplaceFileW
+  is not atomic on Windows (a kill there leaves only a
+  ~RF*.TMP). The rename needs the target closed, and the new
+  file has the rights of its folder, not of the old file.

@@ -464,9 +464,10 @@ BEGIN
   res := "";
   IF Files.Exists(HeadFile) THEN
     s := Files.ReadText(HeadFile, err);
-    IF err = NIL THEN
-      res := Strings.TrimSpace(s)
-    END
+    IF err # NIL THEN
+      Fail("Error: " + FormatErr(err))
+    END;
+    res := Strings.TrimSpace(s)
   END;
   RETURN res
 END GetHead;
@@ -565,7 +566,13 @@ BEGIN
         err := cerr
       END;
       IF err = NIL THEN
-        err := ReplaceFile(tmp, target)
+        (* ReplaceFileW is not atomic: a killed process leaves
+           no HEAD. The token keeps its access rights. *)
+        IF (target = ConfigFile) OR (Os.Goos() # "windows") THEN
+          err := ReplaceFile(tmp, target)
+        ELSE
+          err := Rename(tmp, target)
+        END
       END;
       IF Files.Exists(tmp) THEN
         derr := Files.Remove(tmp)

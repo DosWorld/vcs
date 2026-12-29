@@ -12,8 +12,8 @@ MODULE Sweb;
    rendered and the page is put together after it is released.
    All procedures may run in parallel. *)
 
-IMPORT Files, GO, Json, Shidx, Shist, Sidx, Smd, Sops, Spage,
-  Srepo, Strings, Utf8, Vcol, Vvalid;
+IMPORT Files, GO, Json, Sblob, Shidx, Shist, Sidx, Smd, Sops,
+  Spage, Srepo, Strings, Utf8, Vcol, Vvalid;
 
 CONST
   (* bytes of a file shown on a page *)
@@ -313,8 +313,8 @@ BEGIN
     low := Strings.Lower(name);
     IF (low = "readme.md") OR (low = "readme.txt") THEN
       done := TRUE;
-      Sidx.PeekObject(z, Spage.Field(tree, path), ViewMax, data,
-        more, missing, corrupt);
+      Sblob.PeekObject(z, Spage.Field(tree, path), ViewMax, data
+        , more, missing, corrupt);
       ok := ~missing & ~corrupt;
       IF more THEN
         data := WholeChars(data)
@@ -630,8 +630,8 @@ BEGIN
       IF blob = "" THEN
         notFound := "File not in HEAD"
       ELSE
-        Sidx.PeekObject(r.a.z, blob, ViewMax, data, more, missing
-          , corrupt);
+        Sblob.PeekObject(r.a.z, blob, ViewMax, data, more,
+          missing, corrupt);
         index := Shidx.RepoIndex(r.path, r.a.z, Spage.Field(info
           , "head"), err)
       END

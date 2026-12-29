@@ -65,14 +65,6 @@ do not apply here. Binaries are delivered in bin/ only.
      with a test; other findings go to the owner as a list
      for approval. Then measure again, update prod and
      C:\bin. Checks run on local copies, not on prod.
-156. <repo>.zip readable by any ZIP tool (plan approved
-     2026-12-29; before the review, 155.2 and on). Objects
-     as deflated entries (method 8, CRC-32 of the plain
-     data) instead of stored zlib streams, no recompression.
-     Protocol and client unchanged: the server gives zlib
-     streams as before. Old and mixed archives stay
-     readable; a server command converts repositories one by
-     one. Then prod: fresh copy of the storage, convert.
 157. A silent client holds a connection of the server up to
      6 h, also without a token; 64 of them stop the server
      (REVIEW.MD, S1). Needs a limit of silence in Http of

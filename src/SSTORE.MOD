@@ -1,9 +1,13 @@
 MODULE Sstore;
 
 (* Repository ZIP storage: journal, crash recovery, append
-   and atomic rewrite. *)
+   and atomic rewrite. A repository keeps an object as a
+   deflated entry of its plain data (SIDX.MOD): the body of
+   the zlib stream goes in as it is. A pack (AsPack) keeps
+   the stream in a stored entry. *)
 
-IMPORT Arc, Files, GO, Hash, Io, Os, Sidx, Strings, Time, Vcol;
+IMPORT Arc, Files, GO, Hash, Flate, Io, Os, Sblob, Sidx, Strings
+  , Time, Vcol, Vvalid;
 
 CONST
   Prefix* = "objects/";
@@ -13,6 +17,10 @@ CONST
   SrcFile* = 1;
   SrcArc* = 2;
   SrcIdx* = 3;
+  (* any other entry of an archive, copied as it is *)
+  SrcEntry = 4;
+  (* of a zlib stream, before its deflate body *)
+  HeadLen = 2;
 
 TYPE
   SourceNode = POINTER TO SourceNodeDesc;
@@ -22,12 +30,16 @@ TYPE
     arc: Arc.Reader;
     idx: Sidx.Archive;
     entryIdx: INTEGER;
+    (* of the stream, if it was checked before *)
+    checked: BOOLEAN;
+    meta: Sblob.Meta;
     next: SourceNode
   END;
   SourceList* = POINTER TO SourceListDesc;
   SourceListDesc* = RECORD
     head, tail: SourceNode;
     len: INTEGER;
+    pack: BOOLEAN;
     arcToClose: Arc.Reader;
     idxToClose: Sidx.Archive
   END;
@@ -126,6 +138,40 @@ BEGIN
   AddNode(sl, nd)
 END AddFromArchive;
 
+(* The pack entry entryIdx whose stream was checked: it goes
+   into the archive without being inflated again. *)
+
+PROCEDURE AddChecked*(sl: SourceList; sha: STRING; r: Arc.Reader
+  ; entryIdx: INTEGER; meta: Sblob.Meta);
+BEGIN
+  AddArcEntry(sl, sha, r, entryIdx);
+  sl.tail.checked := TRUE;
+  sl.tail.meta := meta
+END AddChecked;
+
+(* The entry name of z that is no object. *)
+
+PROCEDURE AddEntry*(sl: SourceList; name: STRING; z: Sidx.Archive
+  );
+
+  VAR
+    nd: SourceNode;
+
+BEGIN
+  NEW(nd);
+  nd.kind := SrcEntry;
+  nd.path := name;
+  nd.idx := z;
+  AddNode(sl, nd)
+END AddEntry;
+
+(* Write a pack: the stored zlib streams of an archive. *)
+
+PROCEDURE AsPack*(sl: SourceList);
+BEGIN
+  sl.pack := TRUE
+END AsPack;
+
 PROCEDURE OwnArchive*(sl: SourceList; z: Sidx.Archive);
 BEGIN
   IF sl # NIL THEN
@@ -167,7 +213,7 @@ PROCEDURE JournalTmpPath(zipPath: STRING): STRING;
     ) + JournalExt + ".tmp")
 END JournalTmpPath;
 
-PROCEDURE RewriteTmpPath(zipPath: STRING): STRING;
+PROCEDURE RewriteTmpPath*(zipPath: STRING): STRING;
   RETURN Files.Join(Files.Dir(zipPath), "." + Files.Base(zipPath
     ) + "." + Strings.IntToStr(Os.Pid()) + ".tmp")
 END RewriteTmpPath;
@@ -365,62 +411,6 @@ BEGIN
     , FALSE), 5) + (Time.Second(now, FALSE) DIV 2)
 END DosTimeDate;
 
-PROCEDURE StreamFile(srcPath: STRING; dst: Files.File; buf: Vcol.
-  IoBuf; VAR size, crc: INTEGER; VAR err: GO.Error);
-
-  VAR
-    f: Files.File;
-    n: INTEGER;
-    cerr: GO.Error;
-
-BEGIN
-  size := 0;
-  crc := 0;
-  f := Files.Open(srcPath, err);
-  IF err = NIL THEN
-    REPEAT
-      Files.ReadBlock(f, buf.b, n, err);
-      IF (err = NIL) & (n > 0) THEN
-        crc := Hash.Crc32(buf.b, n, crc);
-        err := Files.WriteBlock(dst, buf.b, n);
-        size := size + n
-      END
-    UNTIL (err # NIL) OR (n = 0);
-    cerr := Files.Close(f);
-    IF err = NIL THEN
-      err := cerr
-    END
-  END
-END StreamFile;
-
-PROCEDURE StreamArc(r: Arc.Reader; idx: INTEGER; dst: Files.File
-  ; buf: Vcol.IoBuf; VAR size, crc: INTEGER; VAR err: GO.Error);
-
-  VAR
-    e: Arc.Entry;
-    n: INTEGER;
-    cerr: GO.Error;
-
-BEGIN
-  size := 0;
-  crc := 0;
-  e := Arc.OpenEntry(r, idx, err);
-  IF err = NIL THEN
-    REPEAT
-      err := Arc.ReadBlock(e, buf.b, n);
-      IF (err = NIL) & (n > 0) THEN
-        crc := Hash.Crc32(buf.b, n, crc);
-        err := Files.WriteBlock(dst, buf.b, n);
-        size := size + n
-      END
-    UNTIL (err # NIL) OR (n = 0);
-    cerr := Arc.CloseEntry(e);
-    IF err = NIL THEN
-      err := cerr
-    END
-  END
-END StreamArc;
-
 PROCEDURE PatchLocalHeader(f: Files.File; lhOff, nameLen, size,
   crc: INTEGER; needZ64Size: BOOLEAN; VAR err: GO.Error);
 
@@ -458,37 +448,40 @@ BEGIN
 END PatchLocalHeader;
 
 PROCEDURE AppendCdRecord(cdSb: Strings.Builder; entryName: STRING
-  ; dosTime, dosDate, crc, size, lhOff: INTEGER);
+  ; dosTime, dosDate, method, crc, csize, fsize, lhOff: INTEGER;
+  extra: STRING);
 
   VAR
     zSize, zOff: BOOLEAN;
-    exLen, ver, sz32, off32: INTEGER;
+    exLen, ver, c32, f32, off32: INTEGER;
     exSb: Strings.Builder;
 
 BEGIN
-  zSize := size >= Sidx.U32Max;
+  zSize := (csize >= Sidx.U32Max) OR (fsize >= Sidx.U32Max);
   zOff := lhOff >= Sidx.U32Max;
   exSb := Strings.NewBuilder();
-  exLen := 0;
   IF zSize OR zOff THEN
-    exLen := 4 + 8 * (ORD(zSize) * 2 + ORD(zOff));
     Sidx.AddU16(exSb, 1);
-    Sidx.AddU16(exSb, exLen - 4);
+    Sidx.AddU16(exSb, 8 * (ORD(zSize) * 2 + ORD(zOff)));
     IF zSize THEN
-      Sidx.AddU64(exSb, size);
-      Sidx.AddU64(exSb, size)
+      Sidx.AddU64(exSb, fsize);
+      Sidx.AddU64(exSb, csize)
     END;
     IF zOff THEN
       Sidx.AddU64(exSb, lhOff)
     END
   END;
   ver := 20;
-  IF exLen > 0 THEN
+  IF zSize OR zOff THEN
     ver := 45
   END;
-  sz32 := size;
+  Strings.Add(exSb, extra);
+  exLen := LEN(Strings.Text(exSb));
+  c32 := csize;
+  f32 := fsize;
   IF zSize THEN
-    sz32 := Sidx.U32Max
+    c32 := Sidx.U32Max;
+    f32 := Sidx.U32Max
   END;
   off32 := lhOff;
   IF zOff THEN
@@ -498,12 +491,12 @@ BEGIN
   Sidx.AddU16(cdSb, ver);
   Sidx.AddU16(cdSb, ver);
   Sidx.AddU16(cdSb, 0);
-  Sidx.AddU16(cdSb, 0);
+  Sidx.AddU16(cdSb, method);
   Sidx.AddU16(cdSb, dosTime);
   Sidx.AddU16(cdSb, dosDate);
   Sidx.AddU32(cdSb, crc);
-  Sidx.AddU32(cdSb, sz32);
-  Sidx.AddU32(cdSb, sz32);
+  Sidx.AddU32(cdSb, c32);
+  Sidx.AddU32(cdSb, f32);
   Sidx.AddU16(cdSb, LEN(entryName));
   Sidx.AddU16(cdSb, exLen);
   Sidx.AddU16(cdSb, 0);
@@ -512,119 +505,321 @@ BEGIN
   Sidx.AddU32(cdSb, 0);
   Sidx.AddU32(cdSb, off32);
   Strings.Add(cdSb, entryName);
-  IF exLen > 0 THEN
-    Strings.Add(cdSb, Strings.Text(exSb))
-  END
+  Strings.Add(cdSb, Strings.Text(exSb))
 END AppendCdRecord;
 
-PROCEDURE WriteEntry(f: Files.File; nd: SourceNode; prefix,
-  dosTime, dosDate: INTEGER; buf: Vcol.IoBuf; cdSb: Strings.
-  Builder; VAR err: GO.Error);
+PROCEDURE WriteLocalHeader(f: Files.File; entryName: STRING;
+  dosTime, dosDate, method, crc, csize, fsize: INTEGER; z64:
+  BOOLEAN; VAR err: GO.Error);
+
+  VAR
+    ver, exLen, c32, f32: INTEGER;
+    sb: Strings.Builder;
+
+BEGIN
+  ver := 20;
+  exLen := 0;
+  c32 := csize;
+  f32 := fsize;
+  IF z64 THEN
+    ver := 45;
+    exLen := 20;
+    c32 := Sidx.U32Max;
+    f32 := Sidx.U32Max
+  END;
+  sb := Strings.NewBuilder();
+  Strings.Add(sb, sigLf);
+  Sidx.AddU16(sb, ver);
+  Sidx.AddU16(sb, 0);
+  Sidx.AddU16(sb, method);
+  Sidx.AddU16(sb, dosTime);
+  Sidx.AddU16(sb, dosDate);
+  Sidx.AddU32(sb, crc);
+  Sidx.AddU32(sb, c32);
+  Sidx.AddU32(sb, f32);
+  Sidx.AddU16(sb, LEN(entryName));
+  Sidx.AddU16(sb, exLen);
+  Strings.Add(sb, entryName);
+  IF z64 THEN
+    Sidx.AddU16(sb, 1);
+    Sidx.AddU16(sb, 16);
+    Sidx.AddU64(sb, fsize);
+    Sidx.AddU64(sb, csize)
+  END;
+  err := Files.WriteString(f, Strings.Text(sb))
+END WriteLocalHeader;
+
+(* An entry of a pack: the zlib stream of an object of an
+   archive, stored. *)
+
+PROCEDURE WritePacked(f: Files.File; nd: SourceNode; dosTime,
+  dosDate: INTEGER; cdSb: Strings.Builder; VAR err: GO.Error);
 
   VAR
     entryName: STRING;
-    lhOff, size, crc, ver, exLen, sz32, copied: INTEGER;
-    knownMeta, needZ64Size: BOOLEAN;
+    lhOff, size, crc, copied, sum: INTEGER;
+    known, z64, stopped: BOOLEAN;
     info: Sidx.EntryInfo;
-    st: Files.Info;
-    lhSb: Strings.Builder;
 
 BEGIN
   entryName := Prefix + nd.sha;
-  lhOff := Files.Pos(f, err);
-  IF err = NIL THEN
-    knownMeta := FALSE;
+  IF (nd.kind # SrcIdx) OR ~Sidx.FindEntry(nd.idx, entryName,
+    info) THEN
+    err := Sidx.BadZip("source object not found")
+  ELSE
+    known := info.method = 0;
     size := 0;
     crc := 0;
-    needZ64Size := FALSE;
-    IF nd.kind = SrcBytes THEN
-      knownMeta := TRUE;
-      size := LEN(nd.data);
-      crc := Sidx.Crc32Str(nd.data, buf);
-      needZ64Size := size >= Sidx.U32Max
-    ELSIF nd.kind = SrcIdx THEN
-      IF ~Sidx.FindEntry(nd.idx, entryName, info) THEN
-        err := Sidx.BadZip("source object not found")
-      ELSIF ODD(info.flags) OR (info.method # 0) THEN
-        err := Sidx.BadZip("source object not stored")
+    IF known THEN
+      size := info.csize;
+      crc := info.crc
+    END;
+    z64 := (info.csize + Sblob.WrapLen >= Sidx.U32Max) OR (info.
+      fsize >= Sidx.U32Max);
+    lhOff := Files.Pos(f, err);
+    IF err = NIL THEN
+      WriteLocalHeader(f, entryName, dosTime, dosDate, 0, crc,
+        size, size, z64, err)
+    END;
+    IF err = NIL THEN
+      Sblob.CopyData(nd.idx, nd.sha, f, NIL, copied, sum, stopped
+        , err)
+    END;
+    IF (err = NIL) & ~known THEN
+      size := copied;
+      crc := sum;
+      IF ~z64 & (size >= Sidx.U32Max) THEN
+        err := Sidx.BadZip("streamed object exceeded 4GB")
       ELSE
-        knownMeta := TRUE;
-        size := info.csize;
-        crc := info.crc;
-        needZ64Size := size >= Sidx.U32Max
+        PatchLocalHeader(f, lhOff, LEN(entryName), size, crc, z64
+          , err)
       END
+    ELSIF (err = NIL) & (copied # size) THEN
+      err := Sidx.BadZip("copied size mismatch")
+    END;
+    IF err = NIL THEN
+      AppendCdRecord(cdSb, entryName, dosTime, dosDate, 0, crc,
+        size, size, lhOff, "")
+    END
+  END
+END WritePacked;
+
+(* Put the zlib stream of the object source into f and check
+   it against its name. *)
+
+PROCEDURE Fetch(nd: SourceNode; f: Files.File; buf: Vcol.IoBuf;
+  VAR meta: Sblob.Meta; VAR err: GO.Error);
+
+  VAR
+    e: Arc.Entry;
+    src: Files.File;
+    b: Vvalid.Budget;
+    n, size, crc: INTEGER;
+    stopped, tooLarge: BOOLEAN;
+    cerr: GO.Error;
+
+BEGIN
+  err := Sblob.Rewind(f);
+  IF err = NIL THEN
+    IF nd.kind = SrcBytes THEN
+      err := Files.WriteString(f, nd.data)
+    ELSIF nd.kind = SrcIdx THEN
+      Sblob.CopyData(nd.idx, nd.sha, f, NIL, size, crc, stopped,
+        err)
     ELSIF nd.kind = SrcFile THEN
-      err := Files.Stat(nd.path, st);
+      src := Files.Open(nd.path, err);
       IF err = NIL THEN
-        needZ64Size := st.Size >= Sidx.U32Max
+        err := Io.CopyFile(src, f, n);
+        cerr := Files.Close(src)
       END
     ELSIF nd.kind = SrcArc THEN
-      needZ64Size := Arc.Size(nd.arc, nd.entryIdx) >= Sidx.U32Max
+      e := Arc.OpenEntry(nd.arc, nd.entryIdx, err);
+      IF err = NIL THEN
+        REPEAT
+          err := Arc.ReadBlock(e, buf.b, n);
+          IF (err = NIL) & (n > 0) THEN
+            err := Files.WriteBlock(f, buf.b, n)
+          END
+        UNTIL (err # NIL) OR (n = 0);
+        cerr := Arc.CloseEntry(e);
+        IF err = NIL THEN
+          err := cerr
+        END
+      END
     ELSE
       err := Sidx.BadZip("unknown source kind")
     END
   END;
   IF err = NIL THEN
-    ver := 20;
-    exLen := 0;
-    IF needZ64Size THEN
-      ver := 45;
-      exLen := 20
-    END;
-    sz32 := size;
-    IF needZ64Size THEN
-      sz32 := Sidx.U32Max
-    END;
-    lhSb := Strings.NewBuilder();
-    Strings.Add(lhSb, sigLf);
-    Sidx.AddU16(lhSb, ver);
-    Sidx.AddU16(lhSb, 0);
-    Sidx.AddU16(lhSb, 0);
-    Sidx.AddU16(lhSb, dosTime);
-    Sidx.AddU16(lhSb, dosDate);
-    Sidx.AddU32(lhSb, crc);
-    Sidx.AddU32(lhSb, sz32);
-    Sidx.AddU32(lhSb, sz32);
-    Sidx.AddU16(lhSb, LEN(entryName));
-    Sidx.AddU16(lhSb, exLen);
-    Strings.Add(lhSb, entryName);
-    IF needZ64Size THEN
-      Sidx.AddU16(lhSb, 1);
-      Sidx.AddU16(lhSb, 16);
-      Sidx.AddU64(lhSb, size);
-      Sidx.AddU64(lhSb, size)
-    END;
-    err := Files.WriteString(f, Strings.Text(lhSb))
-  END;
-  IF err = NIL THEN
-    IF nd.kind = SrcBytes THEN
-      IF size > 0 THEN
-        err := Files.WriteString(f, nd.data)
-      END
-    ELSIF nd.kind = SrcIdx THEN
-      Sidx.CopyObjectRaw(nd.idx, nd.sha, f, copied, err);
-      IF (err = NIL) & (copied # size) THEN
-        err := Sidx.BadZip("copied size mismatch")
-      END
-    ELSIF nd.kind = SrcFile THEN
-      StreamFile(nd.path, f, buf, size, crc, err)
-    ELSE
-      StreamArc(nd.arc, nd.entryIdx, f, buf, size, crc, err)
+    Vvalid.BudgetInit(b, 0);
+    IF ~Sblob.Check(nd.sha, f, b, FALSE, buf, meta, tooLarge, err
+      ) & (err = NIL) THEN
+      err := Sidx.BadZip("object " + nd.sha + " is corrupted")
     END
-  END;
-  IF (err = NIL) & ~knownMeta THEN
-    IF ~needZ64Size & (size >= Sidx.U32Max) THEN
-      err := Sidx.BadZip("streamed object exceeded 4GB")
-    ELSE
-      PatchLocalHeader(f, lhOff, LEN(entryName), size, crc,
-        needZ64Size, err)
-    END
-  END;
-  IF err = NIL THEN
-    AppendCdRecord(cdSb, entryName, dosTime, dosDate, crc, size,
-      lhOff - prefix)
   END
-END WriteEntry;
+END Fetch;
+
+(* Write the deflate body of the stream in f, len bytes. *)
+
+PROCEDURE BodyOfFile(f, dst: Files.File; len: INTEGER; buf: Vcol.
+  IoBuf; VAR crc: INTEGER; VAR err: GO.Error);
+
+  VAR
+    n: INTEGER;
+
+BEGIN
+  err := Files.Seek(f, HeadLen);
+  WHILE (err = NIL) & (len > 0) DO
+    Files.ReadBlock(f, buf.b, n, err);
+    IF (err = NIL) & (n = 0) THEN
+      err := Sidx.BadZip("short object stream")
+    ELSIF err = NIL THEN
+      IF n > len THEN
+        n := len
+      END;
+      crc := Hash.Crc32(buf.b, n, crc);
+      err := Files.WriteBlock(dst, buf.b, n);
+      len := len - n
+    END
+  END
+END BodyOfFile;
+
+(* The same from a pack entry, read to its end so that its
+   CRC-32 is checked. *)
+
+PROCEDURE BodyOfPack(r: Arc.Reader; idx: INTEGER; dst: Files.File
+  ; len: INTEGER; buf: Vcol.IoBuf; VAR crc: INTEGER; VAR err: GO.
+  Error);
+
+  VAR
+    e: Arc.Entry;
+    one: ARRAY 1 OF BYTE;
+    n, skip: INTEGER;
+    cerr: GO.Error;
+
+BEGIN
+  e := Arc.OpenEntry(r, idx, err);
+  IF err = NIL THEN
+    skip := HeadLen;
+    n := 1;
+    WHILE (err = NIL) & (skip > 0) & (n > 0) DO
+      err := Arc.ReadBlock(e, one, n);
+      skip := skip - n
+    END;
+    n := 1;
+    WHILE (err = NIL) & (n > 0) DO
+      err := Arc.ReadBlock(e, buf.b, n);
+      IF (err = NIL) & (n > 0) & (len > 0) THEN
+        IF n < len THEN
+          len := len - n
+        ELSE
+          n := len;
+          len := 0
+        END;
+        crc := Hash.Crc32(buf.b, n, crc);
+        err := Files.WriteBlock(dst, buf.b, n);
+        n := 1
+      END
+    END;
+    IF (err = NIL) & (len > 0) THEN
+      err := Sidx.BadZip("short object stream")
+    END;
+    cerr := Arc.CloseEntry(e);
+    IF err = NIL THEN
+      err := cerr
+    END
+  END
+END BodyOfPack;
+
+(* An object entry of a repository: method 8. scratch: a
+   temporary file, made at the first use. *)
+
+PROCEDURE WriteObject(f: Files.File; nd: SourceNode; prefix,
+  dosTime, dosDate: INTEGER; buf: Vcol.IoBuf; VAR scratch: Files.
+  File; cdSb: Strings.Builder; VAR err: GO.Error);
+
+  VAR
+    entryName: STRING;
+    meta: Sblob.Meta;
+    lhOff, body, crc: INTEGER;
+    fromPack: BOOLEAN;
+    extra: Strings.Builder;
+
+BEGIN
+  entryName := Prefix + nd.sha;
+  fromPack := nd.checked;
+  err := NIL;
+  IF fromPack THEN
+    meta := nd.meta
+  ELSE
+    IF scratch = NIL THEN
+      scratch := Files.TempFile("", "vcs-put-*.bin", err)
+    END;
+    IF err = NIL THEN
+      Fetch(nd, scratch, buf, meta, err)
+    END
+  END;
+  IF err = NIL THEN
+    lhOff := Files.Pos(f, err)
+  END;
+  IF err = NIL THEN
+    body := meta.size - Sblob.WrapLen;
+    WriteLocalHeader(f, entryName, dosTime, dosDate, 8, meta.crc
+      , body, meta.fsize, (body >= Sidx.U32Max) OR (meta.fsize
+      >= Sidx.U32Max), err)
+  END;
+  IF err = NIL THEN
+    (* of the zlib stream as it is given back *)
+    crc := Sblob.CrcAdd(Sblob.ZlibHeadText(), 0);
+    IF fromPack THEN
+      BodyOfPack(nd.arc, nd.entryIdx, f, body, buf, crc, err)
+    ELSE
+      BodyOfFile(scratch, f, body, buf, crc, err)
+    END
+  END;
+  IF err = NIL THEN
+    crc := Sblob.CrcAdd(Sblob.AdlerText(meta.adler), crc);
+    extra := Strings.NewBuilder();
+    Sidx.AddU16(extra, Sidx.ExtraId);
+    Sidx.AddU16(extra, Sidx.ExtraLen);
+    Sidx.AddU32(extra, meta.adler);
+    Sidx.AddU32(extra, crc);
+    AppendCdRecord(cdSb, entryName, dosTime, dosDate, 8, meta.crc
+      , body, meta.fsize, lhOff - prefix, Strings.Text(extra))
+  END
+END WriteObject;
+
+(* Another entry of an archive, its data as they lie. *)
+
+PROCEDURE WriteOther(f: Files.File; nd: SourceNode; prefix,
+  dosTime, dosDate: INTEGER; cdSb: Strings.Builder; VAR err: GO.
+  Error);
+
+  VAR
+    info: Sidx.EntryInfo;
+    lhOff: INTEGER;
+    z64: BOOLEAN;
+
+BEGIN
+  IF ~Sidx.FindEntry(nd.idx, nd.path, info) THEN
+    err := Sidx.BadZip("entry not found")
+  ELSE
+    lhOff := Files.Pos(f, err);
+    z64 := (info.csize >= Sidx.U32Max) OR (info.fsize >= Sidx.
+      U32Max);
+    IF err = NIL THEN
+      WriteLocalHeader(f, nd.path, dosTime, dosDate, info.method
+        , info.crc, info.csize, info.fsize, z64, err)
+    END;
+    IF err = NIL THEN
+      Sblob.CopyEntry(nd.idx, nd.path, f, info, err)
+    END;
+    IF err = NIL THEN
+      AppendCdRecord(cdSb, nd.path, dosTime, dosDate, info.method
+        , info.crc, info.csize, info.fsize, lhOff - prefix, "")
+    END
+  END
+END WriteOther;
 
 PROCEDURE WriteEntries(f: Files.File; sources: SourceList; prefix
   : INTEGER; cdSb: Strings.Builder; VAR cnt: INTEGER; VAR err: GO
@@ -633,6 +828,7 @@ PROCEDURE WriteEntries(f: Files.File; sources: SourceList; prefix
   VAR
     buf: Vcol.IoBuf;
     nd: SourceNode;
+    scratch: Files.File;
     dosTime, dosDate: INTEGER;
 
 BEGIN
@@ -640,16 +836,24 @@ BEGIN
   err := NIL;
   IF (sources # NIL) & (sources.head # NIL) THEN
     buf := Vcol.NewBuf();
+    scratch := NIL;
     DosTimeDate(dosTime, dosDate);
     nd := sources.head;
     WHILE (err = NIL) & (nd # NIL) DO
-      WriteEntry(f, nd, prefix, dosTime, dosDate, buf, cdSb, err)
-        ;
+      IF sources.pack THEN
+        WritePacked(f, nd, dosTime, dosDate, cdSb, err)
+      ELSIF nd.kind = SrcEntry THEN
+        WriteOther(f, nd, prefix, dosTime, dosDate, cdSb, err)
+      ELSE
+        WriteObject(f, nd, prefix, dosTime, dosDate, buf, scratch
+          , cdSb, err)
+      END;
       IF err = NIL THEN
         INC(cnt);
         nd := nd.next
       END
-    END
+    END;
+    Sblob.DropTemp(scratch)
   END
 END WriteEntries;
 
@@ -709,15 +913,109 @@ BEGIN
   END
 END WriteEndRecords;
 
+(* Zeros up to size bytes of the new file f, so that the
+   space is known to be there; f is left at its start. *)
+
+PROCEDURE Reserve(f: Files.File; size: INTEGER; VAR err: GO.Error
+  );
+
+  VAR
+    buf: Vcol.IoBuf;
+    n: INTEGER;
+
+BEGIN
+  err := NIL;
+  buf := Vcol.NewBuf();
+  WHILE (err = NIL) & (size > 0) DO
+    n := LEN(buf.b);
+    IF n > size THEN
+      n := size
+    END;
+    err := Files.WriteBlock(f, buf.b, n);
+    size := size - n
+  END;
+  IF err = NIL THEN
+    err := Files.Seek(f, 0)
+  END
+END Reserve;
+
+(* Write a new archive of sources with the given comment to
+   the file tmp; reserve > 0: take that much disk space
+   first. The sources stay open; on an error tmp is gone. A
+   pack is a temporary file: it is not synced. *)
+
+PROCEDURE Build*(tmp: STRING; sources: SourceList; comment:
+  STRING; reserve: INTEGER): GO.Error;
+
+  VAR
+    cdBytes: STRING;
+    f: Files.File;
+    cdSb: Strings.Builder;
+    cnt, cdOff, endPos: INTEGER;
+    err, cerr, rerr: GO.Error;
+
+BEGIN
+  f := Files.Create(tmp, err);
+  IF err = NIL THEN
+    cdSb := Strings.NewBuilder();
+    IF reserve > 0 THEN
+      Reserve(f, reserve, err)
+    END;
+    IF err = NIL THEN
+      WriteEntries(f, sources, 0, cdSb, cnt, err)
+    END;
+    IF err = NIL THEN
+      cdOff := Files.Pos(f, err)
+    END;
+    IF err = NIL THEN
+      cdBytes := Strings.Text(cdSb);
+      err := Files.WriteString(f, cdBytes)
+    END;
+    IF err = NIL THEN
+      WriteEndRecords(f, cnt, LEN(cdBytes), cdOff, comment, err)
+    END;
+    IF (err = NIL) & (reserve > 0) THEN
+      endPos := Files.Pos(f, err);
+      IF err = NIL THEN
+        err := Files.Truncate(f, endPos)
+      END
+    END;
+    IF (err = NIL) & ((sources = NIL) OR ~sources.pack) THEN
+      err := Files.Sync(f)
+    END;
+    cerr := Files.Close(f);
+    IF err = NIL THEN
+      err := cerr
+    END;
+    IF err # NIL THEN
+      rerr := Files.Remove(tmp)
+    END
+  END;
+  RETURN err
+END Build;
+
+(* Put the built file tmp in the place of zipPath, in one
+   step; on an error tmp is gone. *)
+
+PROCEDURE Replace*(tmp, zipPath: STRING): GO.Error;
+
+  VAR
+    err, rerr: GO.Error;
+
+BEGIN
+  err := Sidx.MoveOver(tmp, zipPath);
+  IF Files.Exists(tmp) THEN
+    rerr := Files.Remove(tmp)
+  END;
+  RETURN err
+END Replace;
+
 PROCEDURE Rewrite*(zipPath: STRING; sources: SourceList; head:
   STRING): GO.Error;
 
   VAR
-    dir, tmp, cdBytes: STRING;
-    f: Files.File;
-    cdSb: Strings.Builder;
-    cnt, cdOff: INTEGER;
-    err, cerr, rerr: GO.Error;
+    dir, tmp: STRING;
+    err: GO.Error;
 
 BEGIN
   err := NIL;
@@ -727,40 +1025,11 @@ BEGIN
   END;
   IF err = NIL THEN
     tmp := RewriteTmpPath(zipPath);
-    f := Files.Create(tmp, err);
-    IF err = NIL THEN
-      cdSb := Strings.NewBuilder();
-      WriteEntries(f, sources, 0, cdSb, cnt, err);
-      IF err = NIL THEN
-        cdOff := Files.Pos(f, err)
-      END;
-      IF err = NIL THEN
-        cdBytes := Strings.Text(cdSb);
-        err := Files.WriteString(f, cdBytes)
-      END;
-      IF err = NIL THEN
-        WriteEndRecords(f, cnt, LEN(cdBytes), cdOff, "HEAD:" +
-          head, err)
-      END;
-      IF err = NIL THEN
-        err := Files.Sync(f)
-      END;
-      cerr := Files.Close(f);
-      IF err = NIL THEN
-        err := cerr
-      END;
-      CloseSources(sources);
-      IF err = NIL THEN
-        err := Files.ReplaceFile(tmp, zipPath)
-      END;
-      IF Files.Exists(tmp) THEN
-        rerr := Files.Remove(tmp)
-      END
-    ELSE
-      CloseSources(sources)
-    END
-  ELSE
-    CloseSources(sources)
+    err := Build(tmp, sources, "HEAD:" + head, 0)
+  END;
+  CloseSources(sources);
+  IF err = NIL THEN
+    err := Replace(tmp, zipPath)
   END;
   RETURN err
 END Rewrite;
@@ -826,7 +1095,7 @@ BEGIN
       err := cerr
     END;
     IF err = NIL THEN
-      err := Files.ReplaceFile(jtmp, jpath)
+      err := Sidx.MoveOver(jtmp, jpath)
     END;
     IF Files.Exists(jtmp) THEN
       rerr := Files.Remove(jtmp)

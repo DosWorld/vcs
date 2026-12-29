@@ -363,7 +363,7 @@ BEGIN
       ()) + ".tmp");
     err := Files.WriteText(tmp, encoded);
     IF err = NIL THEN
-      err := Files.ReplaceFile(tmp, f)
+      err := Sidx.MoveOver(tmp, f)
     END;
     IF err # NIL THEN
       rerr := Files.Remove(tmp)

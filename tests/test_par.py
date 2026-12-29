@@ -17,6 +17,7 @@ import time
 import unittest
 import urllib.request
 import zipfile
+import zlib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -235,7 +236,8 @@ class Case(unittest.TestCase):
                 self.dir / "store" / (repo + ".zip")) as z:
             self.assertEqual(fixlib.object_names(z), set(local))
             for sha, raw in local.items():
-                self.assertEqual(z.read("objects/" + sha), raw)
+                self.assertEqual(z.read("objects/" + sha),
+                                 zlib.decompress(raw))
             self.assertEqual(fixlib.read_head(z),
                              self.local_head(src))
 

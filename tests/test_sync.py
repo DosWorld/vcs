@@ -27,6 +27,7 @@ class Base(unittest.TestCase):
         os.chdir(self.tmp.name)
         self.addCleanup(os.chdir, self.cwd)
         fixlib.OBJECTS_DIR.mkdir(parents=True)
+        fixlib.HEAD_FILE.write_text("")  # as init does
 
     def vcs(self, *args):
         return subprocess.run(

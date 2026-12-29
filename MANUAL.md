@@ -50,6 +50,17 @@ standalone executables:
   (an interrupted write is rolled back from `<name>.zip.journal`
   on the next start), only `gc` rewrites the archive. Archives
   from older servers (with a `HEAD` entry) are read as-is.
+* **Objects in a repository ZIP:** `objects/<sha256>` is a
+  normal deflated entry of the plain data, so `unzip`, 7-Zip
+  or Python `zipfile` extract files whose SHA-256 is their
+  name. Between client and server objects travel as zlib
+  streams; the server makes one from the entry without
+  compressing again: `78 9C`, the deflate data, Adler-32.
+  Adler-32 and the CRC-32 of that stream are kept in a private
+  ZIP extra field (id `0x7A76`, 8 bytes, little-endian, in the
+  central directory). Archives of older servers hold stored
+  zlib streams; they are read as they are, also mixed with
+  new entries, and `vcs-server --convert` rewrites them.
 * **Crash safety (client):** Objects and `HEAD` are written to
   temp files and renamed into place. New objects are flushed to
   disk together, before `HEAD` (or any other record) refers to
@@ -204,6 +215,15 @@ are created automatically on the first `vcs push`.
 * `--cert` (default: none): TLS certificate file (PEM). Enables
   HTTPS when used together with `--key`.
 * `--key` (default: none): TLS private key file (PEM).
+* `--convert [NAME ...]`: Rewrite the repositories of
+  `--storage` (all, or those named without `.zip`) so that
+  every object is a deflated entry, then exit; see
+  docs/ADMIN.md. No server may run on the storage. Each new
+  archive is written beside the old one, read back and
+  compared, then put in its place in one step. One line per
+  repository and a total; exit code 1 if any failed (that
+  one is left as it was). A run that was killed can simply
+  be repeated.
 * `-h`, `--help`: Display built-in CLI help and exit.
 
 ### Authentication & TLS

@@ -297,6 +297,69 @@ BEGIN
   RETURN res
 END Merge;
 
+(* Bring back a file of .myvcs that a process killed inside
+   ReplaceFileW left as <name>~RF<hex>.TMP only: the newest
+   one. *)
+
+PROCEDURE Restore(path: STRING);
+
+  VAR
+    lst: Files.List;
+    name, best: STRING;
+    info: Files.Info;
+    i, newest: INTEGER;
+    err: GO.Error;
+
+BEGIN
+  IF ~Files.Exists(path) THEN
+    best := "";
+    newest := 0;
+    lst := Files.ListDir(Vstore.VcsDir, err);
+    IF err = NIL THEN
+      FOR i := 0 TO Files.Count(lst) - 1 DO
+        name := Files.Join(Vstore.VcsDir, Files.EntryName(lst, i)
+          );
+        IF Strings.HasPrefix(Files.Base(name), Files.Base(path)
+          + "~RF") & (Files.Stat(name, info) = NIL) THEN
+          IF (best = "") OR (info.MtimeNs > newest) THEN
+            best := name;
+            newest := info.MtimeNs
+          END
+        END
+      END
+    END;
+    IF best # "" THEN
+      err := Vstore.Rename(best, path);
+      IF err # NIL THEN
+        Vstore.Fail("Error: " + Vstore.FormatErr(err))
+      END
+    END
+  END
+END Restore;
+
+(* HEAD and the settings after a killed command; the lock is
+   held. Without HEAD the next commit would start a new
+   history: refuse if there are objects. *)
+
+PROCEDURE CheckFiles*;
+
+  VAR
+    lst: Files.List;
+    err: GO.Error;
+
+BEGIN
+  Restore(Vstore.HeadFile);
+  Restore(Vstore.ConfigFile);
+  IF ~Files.Exists(Vstore.HeadFile) THEN
+    lst := Files.ListDir(Vstore.ObjectsDir, err);
+    IF (err # NIL) OR (Files.Count(lst) > 0) THEN
+      Vstore.Fail(Vcol.Cat("Error: .myvcs/HEAD is missing. ",
+        "Write the hash of the last commit into it, ") +
+        "or clone the repository again.")
+    END
+  END
+END CheckFiles;
+
 BEGIN
   scope := "";
   linked := FALSE

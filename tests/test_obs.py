@@ -27,8 +27,8 @@ from drvutil import obj as _obj, out as _out  # noqa: E402
 
 _OBS_MOD = """MODULE ObsTest;
 
-IMPORT Arc, Files, GO, Hash, Json, Os, Shidx, Shist, Sidx,
-  Sstore, Strings, Vcol, Vdiff, Vvalid;
+IMPORT Arc, Files, Flate, GO, Hash, Json, Os, Sblob, Shidx,
+  Shist, Sidx, Sstore, Strings, Vcol, Vdiff, Vvalid;
 
 TYPE
   WorkerArg = POINTER TO WorkerArgDesc;
@@ -135,7 +135,7 @@ BEGIN
     sha := Vcol.ListGet(names, i);
     Must(Sidx.HasObject(z, sha), "HasObject");
     Must(Sidx.Has(z, Sidx.Prefix + sha), "Has");
-    Sidx.ReadObjectSmall(z, sha, 1048576, data, found, err);
+    Sblob.ReadObjectSmall(z, sha, 1048576, data, found, err);
     CheckErr(err, "ReadObjectSmall " + sha);
     Must(found, "found " + sha);
     Strings.Add(sb, sha + ":" + Hash.Sha256Hex(data));
@@ -148,7 +148,7 @@ BEGIN
     sha := Vcol.ListGet(names, 0);
     dst := Files.Create(Files.Join(outDir, "raw.bin"), err);
     CheckErr(err, "create raw.bin");
-    Sidx.CopyObjectRaw(z, sha, dst, csize, err);
+    Sblob.CopyObjectRaw(z, sha, dst, csize, err);
     CheckErr(err, "CopyObjectRaw");
     CheckErr(Files.Close(dst), "close raw.bin");
     Strings.Add(sb, "RAW:" + sha + ":" +
@@ -185,7 +185,7 @@ BEGIN
   i := arg.start;
   WHILE (msg = "OK") & (i < Vcol.ListLen(arg.names)) DO
     sha := Vcol.ListGet(arg.names, i);
-    Sidx.ReadObjectSmall(arg.z, sha, 1048576, data, found, err);
+    Sblob.ReadObjectSmall(arg.z, sha, 1048576, data, found, err);
     IF (err # NIL) OR ~found THEN
       msg := "err:" + sha
     ELSE
@@ -251,7 +251,7 @@ BEGIN
   ELSE
     names := Sidx.ObjectNames(z);
     IF Vcol.ListLen(names) > 0 THEN
-      Sidx.ReadObjectSmall(z, Vcol.ListGet(names, 0), 1048576,
+      Sblob.ReadObjectSmall(z, Vcol.ListGet(names, 0), 1048576,
         data, found, err);
       IF err # NIL THEN
         Must(Sidx.IsBadZip(err), "expected IsBadZip on Read");
@@ -260,7 +260,7 @@ BEGIN
       ELSE
         dst := Files.Create(zipPath + ".tmpout", err);
         CheckErr(err, "create tmpout");
-        Sidx.CopyObjectRaw(z, Vcol.ListGet(names, 0), dst,
+        Sblob.CopyObjectRaw(z, Vcol.ListGet(names, 0), dst,
           csize, err);
         CheckErr(Files.Close(dst), "close tmpout");
         IF err # NIL THEN
@@ -303,12 +303,12 @@ BEGIN
   names := Sidx.ObjectNames(z);
   Must(Vcol.ListLen(names) = expCount, "big ObjectNames len");
   FOR i := 0 TO 2 DO
-    Sidx.ReadObjectSmall(z, Vcol.ListGet(names, i * 10000),
+    Sblob.ReadObjectSmall(z, Vcol.ListGet(names, i * 10000),
       1024, data, found, err);
     CheckErr(err, "ReadObjectSmall big");
     Must(found, "big found")
   END;
-  Sidx.ReadObjectSmall(z, Vcol.ListGet(names, expCount - 1),
+  Sblob.ReadObjectSmall(z, Vcol.ListGet(names, expCount - 1),
     1024, data, found, err);
   CheckErr(err, "ReadObjectSmall big last");
   Must(found, "big last found");
@@ -388,7 +388,9 @@ BEGIN
   sl := Sstore.NewSources();
   FOR i := 0 TO cnt - 1 DO
     sha := Hash.Sha256Hex("big-" + Strings.IntToStr(i));
-    Sstore.AddBytes(sl, sha, "Z" + Strings.IntToStr(i))
+    Sstore.AddBytes(sl, sha, Flate.Compress("big-" +
+      Strings.IntToStr(i), -1, err));
+    CheckErr(err, "Compress")
   END;
   CheckErr(Sstore.Rewrite(zipPath, sl, head), "Rewrite big");
   PrintLn("STOREBIG OK")
@@ -401,7 +403,8 @@ VAR
   err: GO.Error;
 BEGIN
   sl := Sstore.NewSources();
-  Sstore.AddBytes(sl, sha1, "new-payload-1");
+  Sstore.AddBytes(sl, sha1, Flate.Compress("new1", -1, err));
+  CheckErr(err, "Compress");
   Sstore.AddFile(sl, sha2, missingPath);
   err := Sstore.Append(zipPath, sl, "bad-head");
   Must(err # NIL, "expected Append failure");
@@ -419,7 +422,7 @@ BEGIN
   CheckErr(err, "OpenReadOnly");
   head := Sidx.ReadHead(z, err);
   CheckErr(err, "RO ReadHead");
-  Sidx.ReadObjectSmall(z, sha, 1048576, data, found, err);
+  Sblob.ReadObjectSmall(z, sha, 1048576, data, found, err);
   CheckErr(err, "RO ReadObjectSmall");
   Must(found, "RO found");
   CheckErr(Sidx.Close(z), "RO Close");
@@ -465,7 +468,7 @@ BEGIN
     sc := ctx(SpyCtx);
     Json.Add(sc.gets, Json.NewStr(sha));
     IF (sc.z # NIL) & (sha # "") THEN
-      Sidx.ReadObjectSmall(sc.z, sha, Vvalid.MetaMax, raw,
+      Sblob.ReadObjectSmall(sc.z, sha, Vvalid.MetaMax, raw,
         found, err);
       IF err # NIL THEN
         raw := "";
@@ -1037,8 +1040,10 @@ class ServerModules(unittest.TestCase):
         with zipfile.ZipFile(zpath) as zf:
             self.assertIsNone(zf.testzip())
             self.assertEqual(fixlib.read_head(zf), s2)
-            self.assertEqual(zf.read(fixlib.PREFIX + s1), v1)
-            self.assertEqual(zf.read(fixlib.PREFIX + s2), v2)
+            self.assertEqual(zf.read(fixlib.PREFIX + s1),
+                             zlib.decompress(v1))
+            self.assertEqual(zf.read(fixlib.PREFIX + s2),
+                             zlib.decompress(v2))
             start_before = zf.start_dir
         prefix_before = zpath.read_bytes()[:start_before]
         ino_before = os.stat(zpath).st_ino
@@ -1061,8 +1066,10 @@ class ServerModules(unittest.TestCase):
             self.assertEqual(fixlib.read_head(iz), "h2")
             self.assertEqual(fixlib.object_names(iz),
                              {s1, s2, s3, s4})
-            self.assertEqual(iz.read(fixlib.PREFIX + s3), v3)
-            self.assertEqual(iz.read(fixlib.PREFIX + s4), v4)
+            self.assertEqual(iz.read(fixlib.PREFIX + s3),
+                             zlib.decompress(v3))
+            self.assertEqual(iz.read(fixlib.PREFIX + s4),
+                             zlib.decompress(v4))
 
         # Rewrite reading from zpath itself (gc pattern: closes reader first)
         spec3 = w / "spec3.txt"
@@ -1123,7 +1130,8 @@ class ServerModules(unittest.TestCase):
                 self.assertIsNone(zf.testzip())
                 self.assertEqual(fixlib.read_head(zf), s2)
                 self.assertEqual(zf.read(fixlib.PREFIX + s1), v1)
-                self.assertEqual(zf.read(fixlib.PREFIX + s2), v2)
+                self.assertEqual(zf.read(fixlib.PREFIX + s2),
+                                 zlib.decompress(v2))
             p_out = w / f"pout_{is_z64}"
             p_out.mkdir()
             self._run_drv("sidx_dump", pz, p_out)

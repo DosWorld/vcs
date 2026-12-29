@@ -469,6 +469,7 @@ BEGIN
         "running in this working copy; wait for it to ") +
         "finish.")
     END;
+    Vroot.CheckFiles;
     n := Vstore.MigrateObjects();
     IF n > 0 THEN
       Vstore.PrintLn("Moved " + Strings.IntToStr(n) +

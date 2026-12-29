@@ -55,6 +55,21 @@ task 156.
   blocks of integers: 27 to 52 MB, same output (400 random
   pairs compared). Test: test_dmem.
 
+- R9, data loss, high. VSTORE AtomicWriteBytes, GetHead. On
+  Windows HEAD was replaced by ReplaceFileW, which renames the
+  old file away first: a client killed there (power loss,
+  task manager) left no HEAD, and the next commit began a new
+  history; the old commits stayed as objects without a way to
+  them. An error while reading HEAD did the same. Now one
+  rename; a HEAD left as HEAD~RF<hex>.TMP is brought back;
+  no HEAD beside objects, or one that cannot be read, stops
+  the command. Found by killing commands at random: 3 of 4
+  copies went wrong in 70 s, then 290 kills without one.
+  Test: test_left, test_kill (VCS_KILL_SECONDS for longer).
+- R10, garbage, low. VWORK RemoveCopies. A killed checkout left
+  its temporary copies in the working folder for ever; the
+  next command removes them. Test: test_left.
+
 ## Open
 
 - S1, hang, high. SREQ, Http of rt.ogo. A POST without a token
@@ -82,3 +97,20 @@ task 156.
 - SAPI: names of repositories and objects are checked before
   they become paths; roles are checked before the body is
   read. JSON nesting is limited to 512.
+
+## Measured
+
+Windows, 8 threads, machine 3/4 busy with other work; seconds
+and peak MB of the client. Server: at most 24 MB.
+
+| Command | 5000 files | one of 200 MB |
+|---------|------------|---------------|
+| commit  | 6.9 s, 42  | 1.1 s, 12     |
+| status  | 1.3 s, 25  | 0.5 s, 8      |
+| push    | 4.3 s, 23  | 2.2 s, 11     |
+| clone   | 13.2 s, 22 | 2.3 s, 13     |
+| fsck    | 2.0 s, 18  | 0.3 s, 8      |
+| gc      | 0.8 s, 35  | 0.5 s, 11     |
+
+A small commit takes 0.13 s; no stage was found that waits
+while the CPU is idle.

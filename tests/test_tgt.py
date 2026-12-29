@@ -30,6 +30,7 @@ class Target(unittest.TestCase):
         os.chdir(self.tmp.name)
         self.addCleanup(os.chdir, self.cwd)
         fixlib.OBJECTS_DIR.mkdir(parents=True)
+        fixlib.HEAD_FILE.write_text("")  # as init does
         self.tree = {f"f{i}": put_object(f"data {i}".encode())
                      for i in range(4)}
         self.head = commit_of(self.tree)

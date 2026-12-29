@@ -1,15 +1,23 @@
 MODULE Sidx;
 
-(* Compact server ZIP archive reader and object index. *)
+(* Compact server ZIP archive reader and object index. An
+   object entry is a zlib stream stored as it is (old
+   archives) or deflated plain data: the body of the zlib
+   stream, its Adler-32 and the CRC-32 of the whole stream in
+   the private extra field ExtraId. Readers get the zlib
+   form of either. *)
 
-IMPORT Files, Flate, GO, Hash, Strings, Vcol, Vvalid;
+IMPORT Files, Flate, GO, Hash, Os, Strings, Vcol, Vvalid;
 
 CONST
   Prefix* = "objects/";
   ShaLen = 64;
   ObjNameLen = 72;
-  RecBytes = 64;
-  InfoBytes = 32;
+  RecBytes = 76;
+  InfoBytes = 44;
+  (* extra field: id, length 8, Adler-32, CRC-32 *)
+  ExtraId* = 07A76H;
+  ExtraLen* = 8;
   U32Max* = 0FFFFFFFFH;
   U16Max* = 0FFFFH;
   EocdSize = 22;
@@ -24,7 +32,10 @@ TYPE
   (* told the bytes of a block written; FALSE stops *)
   Tick* = PROCEDURE(n: INTEGER): BOOLEAN;
   EntryInfo* = RECORD
-    off*, csize*, fsize*, crc*, method*, flags*: INTEGER
+    off*, csize*, fsize*, crc*, method*, flags*: INTEGER;
+    (* of the extra field, if hasZ *)
+    adler*, zcrc*: INTEGER;
+    hasZ*: BOOLEAN
   END;
   Archive* = POINTER TO ArchiveDesc;
   ArchiveDesc* = RECORD
@@ -115,7 +126,10 @@ BEGIN
   AddU64(sb, info.fsize);
   AddU32(sb, info.crc);
   AddU16(sb, info.method);
-  AddU16(sb, info.flags)
+  AddU16(sb, info.flags);
+  AddU32(sb, info.adler);
+  AddU32(sb, info.zcrc);
+  AddU32(sb, ORD(info.hasZ))
 END PackInfo;
 
 PROCEDURE UnpackInfo(s: STRING; base: INTEGER; VAR info:
@@ -126,8 +140,27 @@ BEGIN
   info.fsize := GetU64(s, base + 16);
   info.crc := GetU32(s, base + 24);
   info.method := GetU16(s, base + 28);
-  info.flags := GetU16(s, base + 30)
+  info.flags := GetU16(s, base + 30);
+  info.adler := GetU32(s, base + 32);
+  info.zcrc := GetU32(s, base + 36);
+  info.hasZ := GetU32(s, base + 40) # 0
 END UnpackInfo;
+
+(* The length of the zlib form of an object entry; of a
+   deflated one without the extra field the plain size. *)
+
+PROCEDURE ZSize*(info: EntryInfo): INTEGER;
+
+  VAR
+    n: INTEGER;
+
+BEGIN
+  n := info.fsize;
+  IF info.hasZ THEN
+    n := info.csize + 6
+  END;
+  RETURN n
+END ZSize;
 
 PROCEDURE Crc32Str*(s: STRING; buf: Vcol.IoBuf): INTEGER;
 
@@ -185,7 +218,7 @@ BEGIN
   RETURN Strings.Text(sb)
 END ReadExact;
 
-PROCEDURE Pread(z: Archive; pos: INTEGER; VAR buf: ARRAY OF BYTE
+PROCEDURE Pread*(z: Archive; pos: INTEGER; VAR buf: ARRAY OF BYTE
   ; want: INTEGER; VAR err: GO.Error);
 
   VAR
@@ -203,8 +236,10 @@ BEGIN
   GO.Unlock(z.mu)
 END Pread;
 
-PROCEDURE ParseZip64Extra(extra: STRING; VAR info: EntryInfo;
-  VAR err: GO.Error);
+(* The fields of a central record: ZIP64 sizes and ours. *)
+
+PROCEDURE ParseExtra(extra: STRING; VAR info: EntryInfo; VAR err
+  : GO.Error);
 
   VAR
     pos, lim, tp, ln, need, cur: INTEGER;
@@ -244,10 +279,15 @@ BEGIN
           info.off := GetU64(extra, cur)
         END
       END
+    ELSIF (tp = ExtraId) & (ln = ExtraLen) & (info.method = 8)
+      THEN
+      info.adler := GetU32(extra, pos + 4);
+      info.zcrc := GetU32(extra, pos + 8);
+      info.hasZ := TRUE
     END;
     pos := pos + 4 + ln
   END
-END ParseZip64Extra;
+END ParseExtra;
 
 PROCEDURE BuildTable(raw: STRING; n: INTEGER; VAR outTable:
   STRING; VAR outN: INTEGER);
@@ -514,6 +554,9 @@ BEGIN
           exLen := GetU16(buf, pos + 30);
           cmLen := GetU16(buf, pos + 32);
           info.off := GetU32(buf, pos + 42);
+          info.adler := 0;
+          info.zcrc := 0;
+          info.hasZ := FALSE;
           recLen := CdSize + fnLen + exLen + cmLen;
           WHILE (err = NIL) & (LEN(buf) - pos < recLen) & (left
             > 0) DO
@@ -545,7 +588,7 @@ BEGIN
                 CdSize + fnLen);
               extra := Strings.Slice(buf, pos + CdSize + fnLen,
                 pos + CdSize + fnLen + exLen);
-              ParseZip64Extra(extra, info, err);
+              ParseExtra(extra, info, err);
               IF err = NIL THEN
                 IF (info.off < 0) OR (info.fsize < 0) OR (info.
                   csize < 0) OR (info.off >= z.startDir - z.
@@ -772,6 +815,26 @@ BEGIN
   RETURN out
 END ObjectNames;
 
+(* Every object entry is deflated, with the extra field. *)
+
+PROCEDURE AllDeflated*(z: Archive): BOOLEAN;
+
+  VAR
+    info: EntryInfo;
+    i: INTEGER;
+    ok: BOOLEAN;
+
+BEGIN
+  ok := TRUE;
+  i := 0;
+  WHILE ok & (i < z.nObj) DO
+    UnpackInfo(z.table, i * RecBytes + 32, info);
+    ok := info.hasZ;
+    INC(i)
+  END;
+  RETURN ok
+END AllDeflated;
+
 PROCEDURE OtherNames*(z: Archive): Vcol.StrList;
 
   VAR
@@ -810,8 +873,8 @@ BEGIN
   RETURN res
 END ReadLocalDataOff;
 
-PROCEDURE DataOffChecked(z: Archive; info: EntryInfo; VAR err: GO
-  .Error): INTEGER;
+PROCEDURE DataOffChecked*(z: Archive; info: EntryInfo; VAR err:
+  GO.Error): INTEGER;
 
   VAR
     dataOff: INTEGER;
@@ -826,10 +889,11 @@ BEGIN
 END DataOffChecked;
 
 (* Read len bytes at pos by blocks into dst and sb (either
-   may be NIL) and give their CRC-32. tick (NIL: none) gets 0
-   after each block; stopped: it said to stop. *)
+   may be NIL) and continue the CRC-32 crc with them. tick
+   (NIL: none) gets 0 after each block; stopped: it said to
+   stop. *)
 
-PROCEDURE ReadRange(z: Archive; pos, len: INTEGER; dst: Files.
+PROCEDURE ReadRange*(z: Archive; pos, len: INTEGER; dst: Files.
   File; sb: Strings.Builder; tick: Tick; VAR crc: INTEGER; VAR
   stopped: BOOLEAN; VAR err: GO.Error);
 
@@ -839,7 +903,6 @@ PROCEDURE ReadRange(z: Archive; pos, len: INTEGER; dst: Files.
 
 BEGIN
   buf := Vcol.NewBuf();
-  crc := 0;
   stopped := FALSE;
   WHILE (err = NIL) & ~stopped & (len > 0) DO
     want := len;
@@ -864,7 +927,7 @@ BEGIN
   END
 END ReadRange;
 
-PROCEDURE ReadStored(z: Archive; dataOff: INTEGER; info:
+PROCEDURE ReadStored*(z: Archive; dataOff: INTEGER; info:
   EntryInfo; dst: Files.File; sb: Strings.Builder; tick: Tick;
   VAR stopped: BOOLEAN; VAR err: GO.Error);
 
@@ -876,6 +939,7 @@ BEGIN
   IF info.csize # info.fsize THEN
     err := BadZip("stored entry size mismatch")
   ELSE
+    crc := 0;
     ReadRange(z, dataOff, info.csize, dst, sb, tick, crc, stopped
       , err);
     IF (err = NIL) & ~stopped & (crc # info.crc) THEN
@@ -884,7 +948,7 @@ BEGIN
   END
 END ReadStored;
 
-PROCEDURE ReadDeflated(z: Archive; dataOff: INTEGER; info:
+PROCEDURE ReadDeflated*(z: Archive; dataOff: INTEGER; info:
   EntryInfo; maxBytes: INTEGER; VAR out: STRING; VAR err: GO.
   Error);
 
@@ -908,6 +972,7 @@ BEGIN
   ELSE
     buf := Vcol.NewBuf();
     sb := Strings.NewBuilder();
+    crc := 0;
     ReadRange(z, dataOff, info.csize, NIL, sb, NIL, crc, stopped
       , err);
     IF err = NIL THEN
@@ -969,238 +1034,6 @@ BEGIN
   END
 END ReadEntrySmall;
 
-PROCEDURE ReadObjectSmall*(z: Archive; sha: STRING; maxBytes:
-  INTEGER; VAR data: STRING; VAR found: BOOLEAN; VAR err: GO.
-  Error);
-BEGIN
-  data := "";
-  found := FALSE;
-  err := NIL;
-  IF Vvalid.IsSha(sha) THEN
-    ReadEntrySmall(z, Prefix + sha, maxBytes, data, found, err)
-  END
-END ReadObjectSmall;
-
-PROCEDURE CopyObjectRaw*(z: Archive; sha: STRING; dst: Files.File
-  ; VAR csize: INTEGER; VAR err: GO.Error);
-
-  VAR
-    info: EntryInfo;
-    dataOff: INTEGER;
-    stopped: BOOLEAN;
-
-BEGIN
-  csize := 0;
-  err := NIL;
-  IF (z = NIL) OR ~Vvalid.IsSha(sha) OR ~FindEntry(z, Prefix +
-    sha, info) THEN
-    err := BadZip("object not found")
-  ELSIF ODD(info.flags) OR (info.method # 0) THEN
-    err := BadZip("object is not stored plain")
-  ELSE
-    dataOff := DataOffChecked(z, info, err);
-    IF err = NIL THEN
-      ReadStored(z, dataOff, info, dst, NIL, NIL, stopped, err);
-      IF err = NIL THEN
-        csize := info.csize
-      END
-    END
-  END
-END CopyObjectRaw;
-
-(* Copy the data of the object sha to dst as it lies in the
-   ZIP: info.method 0 the zlib stream, its CRC checked; 8
-   that stream deflated, to be checked after inflating. *)
-
-PROCEDURE CopyData*(z: Archive; sha: STRING; dst: Files.File;
-  tick: Tick; VAR info: EntryInfo; VAR stopped: BOOLEAN; VAR err
-  : GO.Error);
-
-  VAR
-    dataOff, crc: INTEGER;
-
-BEGIN
-  stopped := FALSE;
-  err := NIL;
-  IF (z = NIL) OR ~Vvalid.IsSha(sha) OR ~FindEntry(z, Prefix +
-    sha, info) THEN
-    err := BadZip("object not found")
-  ELSIF ODD(info.flags) THEN
-    err := BadZip("encrypted entry not supported")
-  ELSE
-    dataOff := DataOffChecked(z, info, err);
-    IF err = NIL THEN
-      IF info.method = 0 THEN
-        ReadStored(z, dataOff, info, dst, NIL, tick, stopped, err
-          )
-      ELSE
-        ReadRange(z, dataOff, info.csize, dst, NIL, tick, crc,
-          stopped, err)
-      END
-    END
-  END
-END CopyData;
-
-PROCEDURE PeekZlib*(raw: STRING; limit: INTEGER; VAR data: STRING
-  ; VAR more, corrupt: BOOLEAN);
-
-  VAR
-    tmpF: Files.File;
-    tmpPath: STRING;
-    err, cerr, rerr: GO.Error;
-
-BEGIN
-  data := "";
-  more := FALSE;
-  corrupt := FALSE;
-  tmpF := Files.TempFile("", "vcs-pk-*.bin", err);
-  IF err # NIL THEN
-    corrupt := TRUE
-  ELSE
-    tmpPath := Files.Name(tmpF);
-    IF raw # "" THEN
-      err := Files.WriteString(tmpF, raw)
-    END;
-    IF err = NIL THEN
-      err := Files.Seek(tmpF, 0)
-    END;
-    IF err = NIL THEN
-      Vvalid.ReadSmallFile(tmpF, limit, data, more, err)
-    END;
-    IF err # NIL THEN
-      corrupt := TRUE;
-      data := "";
-      more := FALSE
-    END;
-    cerr := Files.Close(tmpF);
-    rerr := Files.Remove(tmpPath)
-  END
-END PeekZlib;
-
-PROCEDURE PeekStored(z: Archive; dataOff: INTEGER; info:
-  EntryInfo; limit: INTEGER; VAR data: STRING; VAR more, corrupt
-  : BOOLEAN);
-
-  VAR
-    tmpF: Files.File;
-    tmpPath: STRING;
-    buf: Vcol.IoBuf;
-    crc, copied, stepCap, target, want: INTEGER;
-    err, cerr, rerr: GO.Error;
-    retry: BOOLEAN;
-
-BEGIN
-  tmpF := Files.TempFile("", "vcs-ps-*.bin", err);
-  IF err # NIL THEN
-    corrupt := TRUE
-  ELSE
-    tmpPath := Files.Name(tmpF);
-    buf := Vcol.NewBuf();
-    crc := 0;
-    copied := 0;
-    stepCap := 131072;
-    IF (limit > 32768) & (limit <= 536870912) THEN
-      stepCap := limit * 2 + 65536
-    END;
-    REPEAT
-      retry := FALSE;
-      IF stepCap > info.csize - copied THEN
-        target := info.csize
-      ELSE
-        target := copied + stepCap
-      END;
-      err := Files.Seek(tmpF, copied);
-      WHILE (err = NIL) & (copied < target) DO
-        want := target - copied;
-        IF want > LEN(buf.b) THEN
-          want := LEN(buf.b)
-        END;
-        Pread(z, dataOff + copied, buf.b, want, err);
-        IF err = NIL THEN
-          crc := Hash.Crc32(buf.b, want, crc);
-          err := Files.WriteBlock(tmpF, buf.b, want);
-          copied := copied + want
-        END
-      END;
-      IF err = NIL THEN
-        err := Files.Seek(tmpF, 0);
-        IF err = NIL THEN
-          Vvalid.ReadSmallFile(tmpF, limit, data, more, err)
-        END;
-        IF (err # NIL) & ~more & (copied < info.csize) & Strings.
-          Contains(GO.Text(err), "EOF") THEN
-          err := NIL;
-          retry := TRUE;
-          IF stepCap <= (info.csize - copied) DIV 2 THEN
-            stepCap := stepCap * 2
-          ELSE
-            stepCap := info.csize - copied
-          END
-        END
-      END
-    UNTIL ~retry;
-    IF (err = NIL) & ~more THEN
-      WHILE (err = NIL) & (copied < info.csize) DO
-        want := info.csize - copied;
-        IF want > LEN(buf.b) THEN
-          want := LEN(buf.b)
-        END;
-        Pread(z, dataOff + copied, buf.b, want, err);
-        IF err = NIL THEN
-          crc := Hash.Crc32(buf.b, want, crc);
-          copied := copied + want
-        END
-      END
-    END;
-    IF (err # NIL) OR (~more & (crc # info.crc)) THEN
-      corrupt := TRUE;
-      data := "";
-      more := FALSE
-    END;
-    cerr := Files.Close(tmpF);
-    rerr := Files.Remove(tmpPath)
-  END
-END PeekStored;
-
-PROCEDURE PeekObject*(z: Archive; sha: STRING; limit: INTEGER;
-  VAR data: STRING; VAR more, missing, corrupt: BOOLEAN);
-
-  VAR
-    info: EntryInfo;
-    dataOff: INTEGER;
-    raw: STRING;
-    err: GO.Error;
-
-BEGIN
-  data := "";
-  more := FALSE;
-  missing := FALSE;
-  corrupt := FALSE;
-  IF (z = NIL) OR ~Vvalid.IsSha(sha) OR ~FindEntry(z, Prefix +
-    sha, info) THEN
-    missing := TRUE
-  ELSIF ODD(info.flags) OR ((info.method # 0) & (info.method # 8)
-    ) THEN
-    corrupt := TRUE
-  ELSE
-    dataOff := DataOffChecked(z, info, err);
-    IF err # NIL THEN
-      corrupt := TRUE
-    ELSIF info.method = 8 THEN
-      ReadDeflated(z, dataOff, info, Vvalid.MetaMax, raw, err);
-      IF err # NIL THEN
-        corrupt := TRUE
-      ELSE
-        PeekZlib(raw, limit, data, more, corrupt)
-      END
-    ELSIF info.csize # info.fsize THEN
-      corrupt := TRUE
-    ELSE
-      PeekStored(z, dataOff, info, limit, data, more, corrupt)
-    END
-  END
-END PeekObject;
-
 PROCEDURE ReadHead*(z: Archive; VAR err: GO.Error): STRING;
 
   VAR
@@ -1237,6 +1070,25 @@ BEGIN
   sigLf := "PK";
   sigLf := sigLf + 03X + 04X
 END InitSigs;
+
+(* Put tmp in the place of target in one step. On Windows
+   ReplaceFileW renames the old file away first: a process
+   killed there leaves no target, so a plain rename is used.
+   Elsewhere ReplaceFile keeps mode and owner. *)
+
+PROCEDURE MoveOver*(tmp, target: STRING): GO.Error;
+
+  VAR
+    err: GO.Error;
+
+BEGIN
+  IF Os.Goos() = "windows" THEN
+    err := Files.Rename(tmp, target)
+  ELSE
+    err := Files.ReplaceFile(tmp, target)
+  END;
+  RETURN err
+END MoveOver;
 
 BEGIN
   InitSigs

@@ -5,7 +5,7 @@ MODULE Sops;
    checks of a pushed pack and of a push, garbage collection.
    No HTTP here. *)
 
-IMPORT Arc, Files, GO, Hash, Flate, Json, Shidx, Shist, Sidx,
+IMPORT Arc, Files, GO, Json, Sblob, Sgc, Shidx, Shist, Sidx,
   Sstore, Strings, Sync, Vcol, Vpack, Vvalid;
 
 CONST
@@ -39,7 +39,9 @@ TYPE
   PackDesc = RECORD
     r: Arc.Reader;
     entries: Vcol.Map;
-    objects: Vcol.Map
+    objects: Vcol.Map;
+    (* name -> Sblob.Meta of the checked objects *)
+    metas: Vcol.Map
   END;
   (* reads the pack first, the stored archive second *)
   PackCtx* = POINTER TO PackCtxDesc;
@@ -510,38 +512,10 @@ BEGIN
 END MemoPut;
 
 (* ---- negotiation ---- *)
-(* The names of all stored objects, as a set. *)
-
-PROCEDURE AllNames(z: Sidx.Archive): Vcol.Map;
-
-  VAR
-    names: Vcol.Map;
-    lst: Vcol.StrList;
-    name: STRING;
-    i: INTEGER;
-
-BEGIN
-  names := Vcol.NewMap();
-  lst := Sidx.ObjectNames(z);
-  FOR i := 0 TO Vcol.ListLen(lst) - 1 DO
-    Vcol.PutSet(names, Vcol.ListGet(lst, i))
-  END;
-  lst := Sidx.OtherNames(z);
-  FOR i := 0 TO Vcol.ListLen(lst) - 1 DO
-    name := Vcol.ListGet(lst, i);
-    IF Strings.HasPrefix(name, Sidx.Prefix) & (LEN(name) >
-      PrefixLen) THEN
-      Vcol.PutSet(names, Strings.Slice(name, PrefixLen, LEN(name)
-        ))
-    END
-  END;
-  RETURN names
-END AllNames;
-
-(* The same, sorted. *)
+(* The names of all stored objects, sorted. *)
 
 PROCEDURE ObjectNames*(z: Sidx.Archive): Vcol.StrList;
-  RETURN Vcol.SortedKeys(AllNames(z))
+  RETURN Vcol.SortedKeys(Sgc.AllNames(z))
 END ObjectNames;
 
 PROCEDURE Stored(a: Archive; sha: STRING): BOOLEAN;
@@ -664,6 +638,7 @@ BEGIN
     p.r := r;
     p.entries := Vcol.NewMap();
     p.objects := Vcol.NewMap();
+    p.metas := Vcol.NewMap();
     FOR i := 0 TO Arc.Count(r) - 1 DO
       name := Arc.Name(r, i);
       Vcol.PutInt(p.entries, name, i);
@@ -760,6 +735,20 @@ BEGIN
   RETURN Strings.Text(sb)
 END ReadPacked;
 
+PROCEDURE KeepMeta(p: Pack; sha: STRING; m: Sblob.Meta);
+
+  VAR
+    sb: Strings.Builder;
+
+BEGIN
+  sb := Strings.NewBuilder();
+  Sidx.AddU64(sb, m.size);
+  Sidx.AddU64(sb, m.fsize);
+  Sidx.AddU32(sb, m.crc);
+  Sidx.AddU32(sb, m.adler);
+  Vcol.Put(p.metas, sha, Strings.Text(sb))
+END KeepMeta;
+
 (* Verify every "objects/..." entry, by blocks through the
    temporary file tmp. bad: the name of the first invalid
    one (at most 64 characters); tooLarge: the budget b ran
@@ -774,10 +763,13 @@ PROCEDURE Verify(p: Pack; tmp: STRING; VAR b: Vvalid.Budget; VAR
     f: Files.File;
     i: INTEGER;
     ok: BOOLEAN;
+    meta: Sblob.Meta;
+    buf: Vcol.IoBuf;
     cerr: GO.Error;
 
 BEGIN
   names := Vcol.SortedKeys(p.objects);
+  buf := Vcol.NewBuf();
   i := 0;
   WHILE (err = NIL) & (bad = "") & ~tooLarge & (i < Vcol.ListLen(
     names)) DO
@@ -792,9 +784,13 @@ BEGIN
         ok := FALSE
       END;
       IF ok & (err = NIL) THEN
-        f := Files.Open(tmp, err);
+        f := Files.OpenRW(tmp, err);
         IF err = NIL THEN
-          ok := Vvalid.VerifyFile(name, f, b, TRUE, tooLarge);
+          ok := Sblob.Check(name, f, b, TRUE, buf, meta, tooLarge
+            , err);
+          IF ok THEN
+            KeepMeta(p, name, meta)
+          END;
           cerr := Files.Close(f)
         END
       END
@@ -869,9 +865,24 @@ END Fresh;
 
 PROCEDURE AddSource*(p: Pack; sha: STRING; sl: Sstore.SourceList)
   ;
+
+  VAR
+    s: STRING;
+    m: Sblob.Meta;
+    i: INTEGER;
+
 BEGIN
   ASSERT(PackHas(p, sha));
-  Sstore.AddArcEntry(sl, sha, p.r, EntryOf(p, Sidx.Prefix + sha))
+  i := EntryOf(p, Sidx.Prefix + sha);
+  IF Vcol.Get(p.metas, sha, s) THEN
+    m.size := Sidx.GetU64(s, 0);
+    m.fsize := Sidx.GetU64(s, 8);
+    m.crc := Sidx.GetU32(s, 16);
+    m.adler := Sidx.GetU32(s, 20);
+    Sstore.AddChecked(sl, sha, p.r, i, m)
+  ELSE
+    Sstore.AddArcEntry(sl, sha, p.r, i)
+  END
 END AddSource;
 
 (* ---- push check ---- *)
@@ -1064,193 +1075,6 @@ BEGIN
 END CheckPush;
 
 (* ---- garbage collection ---- *)
-(* Keep the object sha if the archive holds it. *)
-
-PROCEDURE Keep(names, keep: Vcol.Map; sha: STRING);
-BEGIN
-  IF Vcol.Has(names, sha) THEN
-    Vcol.PutSet(keep, sha)
-  END
-END Keep;
-
-(* An object that is stored but cannot be read as a commit or
-   a tree: what it refers to is unknown, so nothing may be
-   removed. *)
-
-PROCEDURE Unreadable(sha: STRING): GO.Error;
-  RETURN Sidx.BadZip("object " + sha +
-    " is not a commit or tree; nothing removed")
-END Unreadable;
-
-(* The walk of chain ended at a stored parent that is no
-   commit, not at the root, a lost object or the limit. *)
-
-PROCEDURE CheckEnd(chain: Shist.CommitList; keepLast: INTEGER;
-  names: Vcol.Map; VAR err: GO.Error);
-
-  VAR
-    n: INTEGER;
-
-BEGIN
-  IF chain # NIL THEN
-    n := 1;
-    WHILE chain.next # NIL DO
-      chain := chain.next;
-      INC(n)
-    END;
-    IF ((keepLast <= 0) OR (n < keepLast)) & Vcol.Has(names,
-      chain.c.parent) THEN
-      err := Unreadable(chain.c.parent)
-    END
-  END
-END CheckEnd;
-
-(* Add the kept part of the chain (oldest first) to keep and
-   the commits that need a new parent to rebuilt (hash ->
-   zlib data, in sl); the result is the new head. *)
-
-PROCEDURE Rebuild(ctx: Shist.ArchCtx; chain: Shist.CommitList;
-  names, keep, rebuilt: Vcol.Map; sl: Sstore.SourceList; VAR err
-  : GO.Error): STRING;
-
-  VAR
-    oldest, nd, nx: Shist.CommitList;
-    tree: Vcol.Map;
-    c: Vcol.Cursor;
-    parent, raw, packed: STRING;
-    obj: Json.Node;
-
-BEGIN
-  oldest := NIL;
-  nd := chain;
-  WHILE nd # NIL DO
-    nx := nd.next;
-    nd.next := oldest;
-    oldest := nd;
-    nd := nx
-  END;
-  parent := "";
-  nd := oldest;
-  WHILE (err = NIL) & (nd # NIL) DO
-    Keep(names, keep, nd.c.tree);
-    tree := Shist.ReadTreeMap(ctx, Shist.ArchGet, nd.c.tree);
-    IF tree = NIL THEN
-      IF Vcol.Has(names, nd.c.tree) THEN
-        err := Unreadable(nd.c.tree)
-      END
-    ELSIF Vcol.First(tree, c) THEN
-      REPEAT
-        Keep(names, keep, Vcol.CurVal(c))
-      UNTIL ~Vcol.Next(c)
-    END;
-    IF nd.c.parent = parent THEN
-      Keep(names, keep, nd.c.hash);
-      parent := nd.c.hash
-    ELSE
-      obj := Shist.LoadJsonObj(ctx, Shist.ArchGet, nd.c.hash);
-      IF obj # NIL THEN
-        Json.SetStr(obj, "parent", parent);
-        raw := Shist.PyJson(obj);
-        parent := Hash.Sha256Hex(raw);
-        packed := Flate.Compress(raw, -1, err);
-        IF err = NIL THEN
-          Vcol.PutSet(rebuilt, parent);
-          Sstore.AddBytes(sl, parent, packed)
-        END
-      END
-    END;
-    IF ctx.err # NIL THEN
-      err := ctx.err
-    END;
-    nd := nd.next
-  END;
-  RETURN parent
-END Rebuild;
-
-(* Commits of head, newest first, at most keepLast (> 0). *)
-
-PROCEDURE Chain(ctx: Shist.ArchCtx; head: STRING; keepLast:
-  INTEGER): Shist.CommitList;
-
-  VAR
-    reached: BOOLEAN;
-
-BEGIN
-  IF keepLast < 0 THEN
-    keepLast := 0
-  END;
-  RETURN Shist.WalkTo(ctx, Shist.ArchGet, head, "", keepLast,
-    reached)
-END Chain;
-
-(* Rewrite path with what z, open on it, keeps; z is closed
-   here before the file is replaced. *)
-
-PROCEDURE Collect(path: STRING; z: Sidx.Archive; keepLast:
-  INTEGER; VAR removed, kept: INTEGER; VAR newHead: STRING; VAR
-  err: GO.Error);
-
-  VAR
-    ctx: Shist.ArchCtx;
-    names, keep, rebuilt: Vcol.Map;
-    chain: Shist.CommitList;
-    sl: Sstore.SourceList;
-    order: Vcol.StrList;
-    head, parent: STRING;
-    c: Vcol.Cursor;
-    i, gone: INTEGER;
-    cerr: GO.Error;
-
-BEGIN
-  head := Sidx.ReadHead(z, err);
-  IF err = NIL THEN
-    ctx := Shist.NewArchCtx(z);
-    names := AllNames(z);
-    chain := Chain(ctx, head, keepLast);
-    err := ctx.err;
-    IF err = NIL THEN
-      CheckEnd(chain, keepLast, names, err)
-    END
-  END;
-  IF err # NIL THEN
-    cerr := Sidx.Close(z)
-  ELSIF (head # "") & (chain = NIL) THEN
-    (* corrupted history: nothing is touched *)
-    kept := Vcol.MapLen(names);
-    newHead := head;
-    err := Sidx.Close(z)
-  ELSE
-    keep := Vcol.NewMap();
-    rebuilt := Vcol.NewMap();
-    sl := Sstore.NewSources();
-    Sstore.OwnArchive(sl, z);
-    parent := Rebuild(ctx, chain, names, keep, rebuilt, sl, err);
-    IF err # NIL THEN
-      Sstore.CloseSources(sl)
-    ELSE
-      order := Vcol.SortedKeys(keep);
-      FOR i := 0 TO Vcol.ListLen(order) - 1 DO
-        Sstore.AddFromArchive(sl, Vcol.ListGet(order, i), z)
-      END;
-      gone := 0;
-      IF Vcol.First(names, c) THEN
-        REPEAT
-          IF ~Vcol.Has(keep, Vcol.CurKey(c)) & ~Vcol.Has(rebuilt
-            , Vcol.CurKey(c)) THEN
-            INC(gone)
-          END
-        UNTIL ~Vcol.Next(c)
-      END;
-      err := Sstore.Rewrite(path, sl, parent);
-      IF err = NIL THEN
-        removed := gone;
-        kept := Vcol.MapLen(keep) + Vcol.MapLen(rebuilt);
-        newHead := parent
-      END
-    END
-  END
-END Collect;
-
 (* Keep the objects reachable from HEAD (of the last keepLast
    commits only, if > 0, with a new parent for the oldest).
    An absent file or one that is no ZIP is left alone. A
@@ -1280,7 +1104,7 @@ BEGIN
   IF err = NIL THEN
     z := Sidx.Open(path, err);
     IF err = NIL THEN
-      Collect(path, z, keepLast, removed, kept, newHead, err)
+      Sgc.Collect(path, z, keepLast, removed, kept, newHead, err)
     ELSIF Strings.Contains(GO.Text(err), "not a zip file") THEN
       err := NIL
     END

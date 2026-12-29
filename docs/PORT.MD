@@ -202,11 +202,14 @@ tables below, are of the removed Python version (e48abc74).
 | VPUSH.MOD   | new: upload of a push, parallel streams      |
 | VCS.MOD     | vcs-cli: argument parser and CLI dispatch    |
 | SIDX.MOD    | vcsidx: server ZIP/ZIP64 reader and index    |
-| SBLOB.MOD   | unpack an object by blocks, with hash check  |
+| SBLOB.MOD   | zlib form of entries: copy, peek, unpack,    |
+|             | check of a stream (task 156)                 |
 | SSTORE.MOD  | vcsstore: append, journal, recover, rewrite  |
 | SHIST.MOD   | vcshist: history walk, build_index, diff     |
 | SHIDX.MOD   | vcshidx: <repo>.zip.idx cache and LRU        |
-| SOPS.MOD    | vcsops: locks, archive cache, push, gc       |
+| SOPS.MOD    | vcsops: locks, archive cache, push           |
+| SGC.MOD     | vcsops: garbage collection                   |
+| SCONV.MOD   | new: vcs-server --convert                    |
 | SAUTH.MOD   | vcsauth: users file, tokens, roles           |
 | SNTFY.MOD   | vcsntfy: ntfy push notifications             |
 | SMD.MOD     | vcsmd: Markdown to HTML, linear time         |
@@ -235,9 +238,13 @@ flowchart TD
   VSTORE --> VVALID & VPROG[VPROG] & VSIG[VSIG] & VCOL[VCOL]
   VDIFF & VPACK & VVALID --> VCOL
   SOPS[SOPS] --> SHIDX[SHIDX] & SHIST[SHIST] & SSTORE[SSTORE]
-  SOPS --> SIDX[SIDX] & VPACK & VVALID
+  SOPS --> SIDX[SIDX] & VPACK & VVALID & SBLOB
+  SOPS --> SGC[SGC]
+  SGC --> SSTORE & SHIST & SIDX
+  SCONV[SCONV] --> SBLOB & SSTORE & SIDX & SREPO & VVALID
+  VSERVER --> SCONV
   SHIDX --> SHIST & SIDX
-  SSTORE --> SIDX
+  SSTORE --> SIDX & SBLOB & VVALID
   SHIST --> SIDX & VDIFF & VVALID
   SIDX --> VVALID & VCOL
   SAUTH[SAUTH] --> VVALID & VCOL
@@ -247,7 +254,8 @@ flowchart TD
   SWEB & SREPO --> VVALID & VCOL
   SMD --> SPAGE & VCOL
   SPAGE --> VVALID
-  SBLOB[SBLOB] --> SIDX
+  SBLOB[SBLOB] --> SIDX & VVALID
+  SHIST & SWEB --> SBLOB
   SAPI & SREPO --> SBLOB
   VEXPORT[VEXPORT] --> SBLOB & SSTORE & SHIST & SIDX
   VEXPORT --> VVALID & VCOL & VPROG & VSIG
@@ -266,8 +274,6 @@ flowchart TD
 | JSON        | no NaN, Infinity, lone surrogates, BOM;      |
 |             | nesting 512 at most                          |
 | gc          | a number beyond float range stays as written |
-| gc          | a deflated entry in the archive is an error, |
-|             | the archive stays                            |
 | gc          | a stored parent or tree that cannot be read  |
 |             | is an error (Python drops what is behind it) |
 | gc          | applies a leftover .journal first            |
@@ -414,6 +420,93 @@ sequenceDiagram
 Peak memory 8 MB for a 768 MB file, stored or deflated
 (win64, 2026-12-29). The linux64 binaries were tested on
 Ubuntu 26.04, the macos64 ones never ran (NOTES.TXT).
+
+## Archive entry (task 156)
+
+`objects/<sha>` of a repository ZIP; packs (`/push`,
+`/objects`, `/fetch`) keep stored zlib streams.
+
+| Field     | New entry                | Old entry        |
+|-----------|--------------------------|------------------|
+| method    | 8 (deflate)              | 0 (stored)       |
+| data      | deflate body of the      | zlib stream      |
+|           | zlib stream, unchanged   |                  |
+| CRC-32    | of the plain data        | of the stream    |
+| file size | of the plain data        | of the stream    |
+| extra     | 0x7A76, 8: Adler-32,     | none             |
+|           | CRC-32 of the stream     |                  |
+|           | 78 9C body Adler         |                  |
+
+The extra field is in the central directory only.
+
+| Entity       | Fields                  | Use             |
+|--------------|-------------------------|-----------------|
+| Sblob.Meta   | size, fsize, crc, adler | of a checked    |
+|              |                         | stream          |
+| Sidx         | ... adler, zcrc, hasZ   | in memory only; |
+| .EntryInfo   |                         | .idx unchanged  |
+| Sops.Pack    | metas: sha -> Meta      | push: no third  |
+|              |                         | inflate         |
+| Sstore       | pack                    | TRUE: /fetch    |
+| .SourceList  |                         | output          |
+
+```mermaid
+flowchart TD
+  P[pushed stream] --> V["VerifyFile: SHA-256, Adler"]
+  V --> M["inflate again without the last byte:
+  must end early; CRC-32, size; no FDICT"]
+  M -->|fail| R[400, as a damaged object]
+  M --> W["method 8: stream less 2 and 4 bytes"]
+```
+
+A second inflate is the price of the check that no bytes
+follow the Adler-32: neither Go nor rt.ogo tells where a
+deflate stream ended in a file.
+
+```mermaid
+flowchart TD
+  G[zlib form wanted] --> S{method}
+  S -->|0| C0[copy, check CRC-32]
+  S -->|8 with field| E["78 9C + body + Adler,
+  check CRC of the field"]
+  E -->|fits| OK[done]
+  E -->|does not| I
+  S -->|8 without| I["inflate, check size and CRC-32"]
+  I -->|fails| X[bad zip: damaged]
+  I -->|field, or SHA of data = name| A["78 9C + body +
+  Adler computed (combine)"]
+  I -->|else| Z[the data is the stream,
+  deflated once more by a tool]
+```
+
+Entries of method 8 without the field (another tool wrote
+them) are read by the server too, both kinds.
+
+| Flipped byte in a body | Result                      |
+|------------------------|-----------------------------|
+| /objects/<sha>, /fetch | 500, "bad CRC-32" or flate  |
+| push that needs the    | 500 "archive is damaged"    |
+| commit                 |                             |
+| blob page              | "Object is corrupted"       |
+| repository page sizes  | the size of the directory   |
+|                        | (not read; before: "?")     |
+| snapshot, export       | error, nothing written      |
+| gc                     | error, archive stays        |
+| --convert              | converted repositories are  |
+|                        | skipped; an old one: FAILED,|
+|                        | left as it was              |
+
+A flipped byte in the Adler-32 or CRC of the field heals:
+both are computed again from the data.
+
+| --convert, per repository                             |
+|-------------------------------------------------------|
+| lock storage, recover journals, then: skip if every   |
+| object has the field; reserve size + 40 an object +   |
+| 64 KB with zeros; copy, checking each object (zlib    |
+| form, SHA-256, no trailing bytes) and each other      |
+| entry; sync; read back and compare comment, names,    |
+| SHA-256 of each object, the other entries; replace    |
 
 ## Server flow
 

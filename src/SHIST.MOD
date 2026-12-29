@@ -3,7 +3,8 @@ MODULE Shist;
 (* Server history walk, incremental path index,
    and commit diff builder. *)
 
-IMPORT Flate, GO, Json, Sidx, Strings, Vcol, Vdiff, Vvalid;
+IMPORT Flate, GO, Json, Sblob, Sidx, Strings, Vcol, Vdiff, Vvalid
+  ;
 
 CONST
   DiffMaxBytes* = 1048576;
@@ -62,8 +63,8 @@ BEGIN
     ac := ctx(ArchCtx);
     (* an object over MetaMax is absent, not an error *)
     IF (ac.z # NIL) & Sidx.FindEntry(ac.z, Sidx.Prefix + sha,
-      info) & (info.fsize <= Vvalid.MetaMax) THEN
-      Sidx.ReadObjectSmall(ac.z, sha, Vvalid.MetaMax, raw, found
+      info) & (Sidx.ZSize(info) <= Vvalid.MetaMax) THEN
+      Sblob.ReadObjectSmall(ac.z, sha, Vvalid.MetaMax, raw, found
         , err);
       IF err # NIL THEN
         ac.err := err;
@@ -83,7 +84,7 @@ BEGIN
   missing := FALSE;
   corrupt := FALSE;
   IF (ctx # NIL) & (ctx IS ArchCtx) & (ctx(ArchCtx).z # NIL) THEN
-    Sidx.PeekObject(ctx(ArchCtx).z, sha, limit, data, more,
+    Sblob.PeekObject(ctx(ArchCtx).z, sha, limit, data, more,
       missing, corrupt)
   ELSE
     missing := TRUE
@@ -599,7 +600,7 @@ BEGIN
   IF (get = NIL) OR ~get(ctx, sha, raw) THEN
     missing := TRUE
   ELSE
-    Sidx.PeekZlib(raw, limit, data, more, corrupt)
+    Sblob.PeekZlib(raw, limit, data, more, corrupt)
   END
 END PeekViaGet;
 

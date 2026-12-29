@@ -691,6 +691,7 @@ PROCEDURE Fetch(x: Sreq.Request; repo: STRING; names: Vcol.
 BEGIN
   seen := Vcol.NewMap();
   sl := Sstore.NewSources();
+  Sstore.AsPack(sl);
   a := NIL;
   t := Sreq.NewTemp(err);
   IF err = NIL THEN

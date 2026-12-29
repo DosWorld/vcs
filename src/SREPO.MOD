@@ -280,7 +280,8 @@ BEGIN
 END Summary;
 
 (* ---- blobs ---- *)
-(* The unpacked size of blob, -1 if it cannot be read. f: a
+(* The unpacked size of blob, -1 if it cannot be read. A
+   deflated entry of the server tells it itself. f: a
    temporary file, made at the first use; err: it cannot be. *)
 
 PROCEDURE BlobSize(z: Sidx.Archive; blob: STRING; VAR f: Files.
@@ -290,6 +291,7 @@ PROCEDURE BlobSize(z: Sidx.Archive; blob: STRING; VAR f: Files.
     node: Json.Node;
     n: INTEGER;
     ok, stopped: BOOLEAN;
+    info: Sidx.EntryInfo;
     rerr: GO.Error;
 
 BEGIN
@@ -298,7 +300,9 @@ BEGIN
   GO.Lock(mu);
   node := Json.Get(sizes, blob);
   GO.Unlock(mu);
-  IF node # NIL THEN
+  IF Sidx.FindEntry(z, Sidx.Prefix + blob, info) & info.hasZ THEN
+    n := info.fsize
+  ELSIF node # NIL THEN
     n := Json.Int(node, ok)
   ELSE
     IF f = NIL THEN
