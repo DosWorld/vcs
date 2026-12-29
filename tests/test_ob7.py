@@ -879,7 +879,7 @@ _CORE_MOD = """MODULE CoreTest;
 
 IMPORT Files, GO, Hash, Json, Os, Regexp, Strings, Time, Utf8,
   Vcfg, Vcol, Vdiff, Vmerge, Vnet, Vpack, Vprog, Vrebase, Vscan,
-  Vsig, Vstore, Vvalid, Vwork;
+  Vsig, Vstore, Vvalid, Vwork, Vfetch;
 
 VAR
   cmd: STRING;
@@ -978,6 +978,7 @@ END TestVcol;
 PROCEDURE TestVvalid(dir: STRING);
 VAR sha, badSha, data, s1, s2: STRING; m: Vcol.Map;
   f: Files.File; err: GO.Error; tooBig, tooLarge: BOOLEAN;
+  dataLen, crc, used: INTEGER;
   b: Vvalid.Budget; n: INTEGER;
 BEGIN
   sha := Hash.Sha256Hex("hello valid");
@@ -1057,15 +1058,15 @@ BEGIN
   f := Files.Open(Files.Join(dir, "ok.zlib"), err);
   CheckErr(err, "open ok.zlib budget");
   Vvalid.BudgetInit(b, 11);
-  Must(Vvalid.VerifyFile(sha, f, b, TRUE, tooLarge) &
-    ~tooLarge, "Budget exact");
+  Must(Vvalid.VerifyFile(sha, f, b, TRUE, tooLarge, dataLen,
+    crc, used) & ~tooLarge & (dataLen = 11), "Budget exact");
   CheckErr(Files.Close(f), "close ok budget");
 
   f := Files.Open(Files.Join(dir, "ok.zlib"), err);
   CheckErr(err, "open ok.zlib budget 2");
   Vvalid.BudgetInit(b, 10);
-  Must(~Vvalid.VerifyFile(sha, f, b, TRUE, tooLarge) &
-    tooLarge, "Budget over");
+  Must(~Vvalid.VerifyFile(sha, f, b, TRUE, tooLarge, dataLen,
+    crc, used) & tooLarge, "Budget over");
   CheckErr(Files.Close(f), "close ok budget 2");
 
   f := Files.Open(Files.Join(dir, "ok.zlib"), err);
@@ -1308,7 +1309,7 @@ BEGIN
   Vnet.ToPull(remote, rhead, wanted, status, body, err);
   CheckErr(err, "ToPull");
   Must(status = 200, "ToPull status");
-  Vnet.FetchObjects(remote, wanted, status, body, err);
+  Vfetch.FetchObjects(remote, wanted, status, body, err);
   CheckErr(err, "FetchObjects");
   Must(status = 200, "FetchObjects status");
   tree := Vstore.CommitTree(rhead, ok);
@@ -1365,7 +1366,7 @@ BEGIN
   Vcol.ListAdd(w, sha1);
   Vcol.ListAdd(w, sha2);
   Vcol.ListAdd(w, sha1);
-  Vnet.FetchObjects(remote, w, status, body, err);
+  Vfetch.FetchObjects(remote, w, status, body, err);
   CheckErr(err, "FetchObjects dup");
   Must(status = 200, "FetchObjects dup status");
   Vstore.SyncObjects(FALSE);

@@ -372,7 +372,7 @@ BEGIN
     "reset --hard to a good commit may repair it).")
 END FailCorrupt;
 
-PROCEDURE MarkUnsynced*(path: STRING);
+PROCEDURE MarkUnsynced*(path: STRING): GO.Error;
 
   VAR
     abs, mp: STRING;
@@ -384,6 +384,7 @@ BEGIN
   IF err # NIL THEN
     abs := path
   END;
+  err := NIL;
   GO.Lock(unsyncedMu);
   IF ~hasMarker THEN
     mp := Files.Abs(UnsyncedFile, err);
@@ -400,18 +401,19 @@ BEGIN
         err := cerr
       END
     END;
-    IF err # NIL THEN
-      GO.Unlock(unsyncedMu);
-      Fail("Error: " + FormatErr(err))
+    IF err = NIL THEN
+      markerPath := mp;
+      hasMarker := TRUE
+    END
+  END;
+  IF err = NIL THEN
+    IF unsyncedList = NIL THEN
+      unsyncedList := Vcol.NewList()
     END;
-    markerPath := mp;
-    hasMarker := TRUE
+    Vcol.ListAdd(unsyncedList, abs)
   END;
-  IF unsyncedList = NIL THEN
-    unsyncedList := Vcol.NewList()
-  END;
-  Vcol.ListAdd(unsyncedList, abs);
-  GO.Unlock(unsyncedMu)
+  GO.Unlock(unsyncedMu);
+  RETURN err
 END MarkUnsynced;
 
 PROCEDURE NextTag*(): STRING;
@@ -601,8 +603,10 @@ BEGIN
     IF err # NIL THEN
       Fail("Error: " + FormatErr(err))
     END;
-    MarkUnsynced(target);
-    err := AtomicWriteBytes(target, packed, FALSE);
+    err := MarkUnsynced(target);
+    IF err = NIL THEN
+      err := AtomicWriteBytes(target, packed, FALSE)
+    END;
     IF err # NIL THEN
       Fail("Error: " + FormatErr(err))
     END
@@ -691,7 +695,9 @@ BEGIN
           IF ~Files.Exists(dst) THEN
             err := Files.MakeDirAll(Files.Dir(dst));
             IF err = NIL THEN
-              MarkUnsynced(dst);
+              err := MarkUnsynced(dst)
+            END;
+            IF err = NIL THEN
               err := Rename(tmp, dst);
               IF (err # NIL) & Files.Exists(dst) THEN
                 err := NIL

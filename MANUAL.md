@@ -210,8 +210,11 @@ are created automatically on the first `vcs push`.
   than the request body.
 * `--max-conn` (default `64`): Connections served at once.
   More get `503` at once (over TLS they are closed); clients
-  retry. One `vcs push` opens up to `VCS_STREAMS` (6)
+  retry. One `vcs push` opens up to `VCS_STREAMS` (8)
   connections; with fewer free it uses fewer.
+  A client silent for 60 s inside a request body loses its
+  connection (`VCS_BODY_SILENCE`, environment variable: 1 to
+  3600 seconds).
 * `--cert` (default: none): TLS certificate file (PEM). Enables
   HTTPS when used together with `--key`.
 * `--key` (default: none): TLS private key file (PEM).
@@ -331,6 +334,7 @@ users can be added without a restart.
   with `A`/`M`/`D` status and `+`/`-` line counts, and a colored
   unified diff per file. Binary files and files over 1 MB are
   listed without a diff; the page shows at most 10000 diff lines.
+  Files after that limit are only listed, their counts are `?`.
   Commit hashes in all tables link to this page.
 * **`/snapshot/<name>` (Snapshot Download):** Downloads the
   `HEAD` tree as a `.zip` archive.
@@ -463,7 +467,7 @@ after SIGTERM, 149 after Ctrl+Break).
 * `vcs push [--force] [--dry-run]`: Uploads the missing objects
   reachable from `HEAD` in packs, several at a time.
   - `VCS_STREAMS` (environment variable): uploads at once, 1 to
-    16, default 6; another value counts as 6. `1` sends the
+    16, default 8; another value counts as 8. `1` sends the
     packs one after another. More streams help where one
     connection is slow.
   - A pack holds whole objects; its size is the total divided
@@ -487,9 +491,14 @@ after SIGTERM, 149 after Ctrl+Break).
   without uploading. Validates the local commit chain before
   sending.
 * `vcs pull [--dry-run]`: Downloads the missing objects in
-  batches of 1000 through a temp file (memory does not grow with
-  file size); every object is checked against its hash before it
-  is stored, so an interrupted pull resumes. If local `HEAD` is
+  batches of 250, up to 4 at once, each through a temp file
+  (memory does not grow with file size); every object is checked
+  against its hash before it is stored, so an interrupted pull
+  resumes. `VCS_STREAMS` below 4 lowers the number of requests
+  at once, `1` sends them one by one; more than 4 are never
+  used. Each request is tried 3 times on network errors; a
+  batch that still fails while other streams run goes back to
+  them, with one stream fewer. If local `HEAD` is
   behind, fast-forwards to remote `HEAD`; if both sides have new
   commits, rebases the local commits on top of remote `HEAD` with
   a three-way file merge. Refuses to run over uncommitted
@@ -546,11 +555,12 @@ objects; a step without a count shows the label only.
   objects, asking the server again; then per pack: packing and
   upload (both count bytes; after the upload a note says what
   the server does).
-* `pull`, `clone`: asking the server; per batch of 1000
-  objects: download (bytes), checking objects; then the
-  checkout.
+* `pull`, `clone`: asking the server; with one batch (up to
+  250 objects) download (bytes) and checking objects, with more
+  one bar `fetch` that counts the stored objects and shows the
+  MB received; then the checkout.
 * `gc`: server removes old objects, reading the server object
-  list, download, checking objects, the checkout, removing
+  list, the download as in `pull`, the checkout, removing
   objects.
 * The checkout (`pull`, `clone`, `checkout`, `reset`, `gc`):
   checking working copy, removing files, copying files.
@@ -565,7 +575,7 @@ Scanning, checking objects and copying files also show the MB
 processed and the speed if the line is wide enough for them
 besides the bar. Speed and ETA are measured from the first
 data of a phase; ETA appears after 2 s. The bar keeps its
-width during a phase. Several packs or batches are numbered
+width during a phase. Several packs are numbered
 (`upload 2/3`). Nothing is drawn for a phase shorter than
 0.5 s, and the line is also erased when a command fails or is
 cancelled.
@@ -574,8 +584,8 @@ It is shown only when stderr is a terminal. The
 `VCS_PROGRESS` environment variable overrides this:
 `0` never shows it, `1` always does. With the bar
 shown, the `pack i/N uploaded` and `batch i/N fetched`
-lines are not printed; without it they are, so logs
-are as before.
+lines are not printed; without it they are, the batches in
+the order they were stored.
 
 ### General
 
@@ -789,6 +799,6 @@ The dashboard, `/manual`, `/repo/<name>`, `/blob/...`, and
 * **`gc --dry-run` is a no-op notice.** Server-side garbage
   collection is not simulated in dry-run mode.
 * **Large repositories.** Push sends packs of 1 to 8 MB, pull
-  fetches batches of 1000 objects, both show progress bars
+  fetches batches of 250 objects, both show progress bars
   or print a line per pack/batch; a single file must fit in
   the server `--max-body` limit (4 GB by default).

@@ -12,6 +12,8 @@ IMPORT Files, GO, Http, Net, Os, Sapi, Sauth, Sblob, Sconv,
 
 CONST
   HeaderTimeoutMs = 30000;
+  (* seconds of silence inside a request body *)
+  BodySilence = 60;
   (* rt.ogo has only limits of a whole request *)
   TransferTimeoutMs = 21600000;
   ShutdownMs = 2000;
@@ -536,6 +538,24 @@ BEGIN
   PrintLn("Press Ctrl+C" + hint + " to stop.")
 END Banner;
 
+(* VCS_BODY_SILENCE, 1 to 3600 seconds, else the default: a
+   client that stalls longer loses its connection, else a few
+   silent ones would use up --max-conn. *)
+
+PROCEDURE SilenceMs(): INTEGER;
+
+  VAR
+    n: INTEGER;
+    err: GO.Error;
+
+BEGIN
+  n := Strings.StrToInt(Os.Getenv("VCS_BODY_SILENCE"), err);
+  IF (err # NIL) OR (n < 1) OR (n > 3600) THEN
+    n := BodySilence
+  END;
+  RETURN n * 1000
+END SilenceMs;
+
 PROCEDURE Run(o: Sopt.Options);
 
   VAR
@@ -556,6 +576,7 @@ BEGIN
   Http.SetMaxConns(server, o.maxConn);
   Http.SetReadHeaderTimeout(server, HeaderTimeoutMs);
   Http.SetReadTimeout(server, TransferTimeoutMs);
+  Http.SetBodyIdleTimeout(server, SilenceMs());
   Http.SetWriteTimeout(server, TransferTimeoutMs);
   IF o.cert # "" THEN
     CheckCert(o.cert, o.key);

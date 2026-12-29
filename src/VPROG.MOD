@@ -512,15 +512,6 @@ BEGIN
   AddN(1)
 END Add;
 
-PROCEDURE Set*(done: INTEGER);
-BEGIN
-  GO.Lock(mu);
-  IF active # NIL THEN
-    UpdateLocked(done, active.bytes)
-  END;
-  GO.Unlock(mu)
-END Set;
-
 PROCEDURE Received*(n: INTEGER);
 BEGIN
   GO.Lock(mu);
@@ -542,18 +533,6 @@ BEGIN
   END;
   GO.Unlock(mu)
 END Expect;
-
-PROCEDURE SetNote*(note: STRING);
-BEGIN
-  GO.Lock(mu);
-  IF (active # NIL) & (active.note # note) THEN
-    active.note := note;
-    IF Time.Mono() - active.startNs >= DelayNs THEN
-      DrawLocked(TRUE)
-    END
-  END;
-  GO.Unlock(mu)
-END SetNote;
 
 PROCEDURE Clear*;
 BEGIN

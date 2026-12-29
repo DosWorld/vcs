@@ -78,6 +78,29 @@ BEGIN
     )
 END IsBadZip;
 
+(* The text of err, that of BadZip as it was given. *)
+
+PROCEDURE ErrText*(err: GO.Error): STRING;
+
+  VAR
+    s, mark, tail: STRING;
+    i: INTEGER;
+
+BEGIN
+  s := GO.Text(err);
+  mark := "bad zip: ";
+  tail := ": invalid syntax";
+  i := Strings.Find(s, mark, 0);
+  IF i >= 0 THEN
+    s := Strings.Slice(s, i + LEN(mark), LEN(s));
+    IF Strings.HasSuffix(s, tail) THEN
+      (* also the closing quote *)
+      s := Strings.Slice(s, 0, LEN(s) - LEN(tail) - 1)
+    END
+  END;
+  RETURN s
+END ErrText;
+
 PROCEDURE GetU16*(s: STRING; pos: INTEGER): INTEGER;
   RETURN ORD(s[pos]) + LSL(ORD(s[pos + 1]), 8)
 END GetU16;

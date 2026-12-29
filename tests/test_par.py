@@ -41,6 +41,7 @@ class Request:
         self.kind = path.split("?")[0].rsplit("/", 1)[-1]
         self.n = 0          # number among its kind, from 1
         self.status = 0
+        self.landed = False
         self.done = threading.Event()
 
 
@@ -110,10 +111,14 @@ class Link:
         finally:
             near.close()
             if req:
-                if req.kind == "objects":
-                    with self.lock:
-                        self.flying -= 1
+                self._landed(req)
                 req.done.set()
+
+    def _landed(self, req):
+        with self.lock:
+            if req.kind == "objects" and not req.landed:
+                self.flying -= 1
+            req.landed = True
 
     def _refuse(self, near, req, body, status):
         got = len(body)
@@ -139,6 +144,8 @@ class Link:
                     if first:
                         req.status = int(data.split()[1])
                         first = False
+                        # the client may go on from here
+                        self._landed(req)
                     near.sendall(data)
                 near.shutdown(socket.SHUT_WR)
             except OSError:
@@ -314,8 +321,8 @@ class Parallel(Case):
         src = self.work("src", blobs(20, 500 * KB))
         link = Link(self, self.port, rate=8 * MB)
         for i, (value, peak) in enumerate((
-                (None, 6), ("0", 6), ("17", 6), ("x", 6),
-                ("-2", 6), ("3", 3), ("16", 16))):
+                (None, 8), ("0", 8), ("17", 8), ("x", 8),
+                ("-2", 8), ("3", 3), ("16", 16))):
             link.peak = 0
             self.vcs(src, "remote", f"{link.url}/v{i}")
             self.vcs(src, "push", streams=value, VCS_PACK_MB="0")

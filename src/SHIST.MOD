@@ -656,7 +656,7 @@ PROCEDURE CommitDiff*(ctx: GetterCtx; get: Getter; peek: Peeker;
     filesArr, linesArr, fObj, res: Json.Node;
     i, j, budget, addCnt, delCnt: INTEGER;
     path, a, b, status, dataA, dataB, noteA, noteB, note: STRING;
-    hasA, hasB, truncated, ok: BOOLEAN;
+    hasA, hasB, compared, truncated, ok: BOOLEAN;
 
 BEGIN
   res := NIL;
@@ -685,11 +685,17 @@ BEGIN
         ELSE
           status := "M"
         END;
-        PeekText(ctx, get, peek, hasA, a, dataA, noteA);
-        PeekText(ctx, get, peek, hasB, b, dataB, noteB);
-        note := noteA;
-        IF note = "" THEN
-          note := noteB
+        compared := budget > 0;
+        IF compared THEN
+          PeekText(ctx, get, peek, hasA, a, dataA, noteA);
+          PeekText(ctx, get, peek, hasB, b, dataB, noteB);
+          note := noteA;
+          IF note = "" THEN
+            note := noteB
+          END
+        ELSE
+          (* no line would be shown: the file is not read *)
+          note := "diff truncated"
         END;
         addCnt := 0;
         delCnt := 0;
@@ -708,8 +714,10 @@ BEGIN
         END;
         fObj := Json.NewObj();
         Json.SetStr(fObj, "path", path);
-        Json.SetInt(fObj, "add", addCnt);
-        Json.SetInt(fObj, "del", delCnt);
+        IF compared THEN
+          Json.SetInt(fObj, "add", addCnt);
+          Json.SetInt(fObj, "del", delCnt)
+        END;
         Json.Set(fObj, "lines", linesArr);
         Json.SetStr(fObj, "status", status);
         Json.SetStr(fObj, "note", note);

@@ -1,10 +1,8 @@
 # Code review (task 155)
 
 Goals: security; no hangs, no data damage; least memory and
-highest speed; simpler code. State: most client modules and
-the network half of the server (SAUTH, SREQ, SAPI, VSERVER,
-SWEB, SPAGE, SMD, SNTFY) read; storage modules wait for
-task 156.
+highest speed; simpler code. State: most client modules, all
+of the server and VEXPORT read.
 
 ## Fixed at once
 
@@ -70,22 +68,55 @@ task 156.
   its temporary copies in the working folder for ever; the
   next command removes them. Test: test_left.
 
+- S6, data loss, medium. SSTORE ReadJournal, Append. A journal
+  that could not be read (error of the disk) counted as a
+  broken one and was deleted: the torn archive could not be
+  repaired any more. Now the error stops the write and the
+  journal stays. Test: test_obs, recover.
+- S7, data loss at a power loss, medium, Unix. SSTORE SyncDir.
+  The folder was not synced: the journal could be missing
+  while the archive was half written, and one removed after a
+  push could come back and undo it. Now synced before the
+  archive is touched and after the removal. Found by reading.
+- S8, as R9, for files the server replaces under Windows:
+  one rename (SIDX MoveOver, task 156).
+
+- S10, speed, medium. SHIST CommitDiff. The commit page read
+  and compared every file, also after its 10000 lines were
+  used up: 5.4 s for 4000 files of 60 KB, now 0.08 s. Such
+  files are listed only, with `?` for their counts.
+  Test: test_obs.
+
+- S1, hang, high. VSERVER, Http of rt.ogo. A POST without a
+  token that announced 200000 bytes and sent 3 got its 401,
+  but net/http waited for the rest up to 6 h: 64 of them
+  (--max-conn) stopped the server for all. Now a client may be
+  silent for 60 s inside a body (VCS_BODY_SILENCE), a slow
+  but steady upload goes on. Test: test_hard, Silent.
+- S9, speed, low. SBLOB Check. Each pushed object was inflated
+  twice; Flate.Consumed tells bytes behind the stream in one
+  pass: push of 4000 small files 1.9 to 2.7 s, now 1.5 to
+  1.6 s.
+
+- R11, low. VNET. A full disk during a download was taken for
+  a network error: two more tries, 6 s, "Network error". Now
+  it ends at once with "Error: write ...". Test: test_down.
+- R12, low. VSTORE MarkUnsynced ended the program from a
+  worker thread and left temporary files (task 159). Now it
+  gives its error back. Test: test_down.
+
 ## Open
 
-- S1, hang, high. SREQ, Http of rt.ogo. A POST without a token
-  that announces 200000 bytes and sends 3 gets its 401, but
-  net/http then waits for the rest: the connection counts
-  until the limit of 6 h. 64 of them (--max-conn) stop the
-  server for all. Measured with --max-conn 8: 503 for 40 s,
-  until the test ended. A limit of 6 h is needed for slow
-  uploads; what is missing is a limit of silence. It takes a
-  procedure of Http in rt.ogo:
-  SetBodyIdleTimeout(server, ms): a read of the body waits at
-  most ms; a body left unread by the handler closes the
-  connection at once.
+Task 155 in BACKLOG.TXT: simplify.
 
 ## Checked, no finding
 
+- A full disk (Linux, 24 MB tmpfs): push, commit, pull, the
+  checkout, --convert. HEAD, archive and store stay right, the
+  next command after space is free completes. With no free
+  byte the server does not start: server.run is not written.
+- An archive of 4.7 GB (Windows): --convert, push, clone, read
+  behind 4 GB, gc, fsck.
 - VNET, Http: the 300 s limit silence, not a whole download.
 - VWORK, VSCAN, VNET pools: workers drain the channel after an
   error or a signal; no sender stays blocked.
@@ -97,6 +128,10 @@ task 156.
 - SAPI: names of repositories and objects are checked before
   they become paths; roles are checked before the body is
   read. JSON nesting is limited to 512.
+- Archives with one flipped bit: 400 exported, 120 cloned from
+  a server; each was refused or gave the right files.
+- SOPS: locks, references of the archive cache, drain at the
+  stop; SHIDX: a broken index is built again.
 
 ## Measured
 

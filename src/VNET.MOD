@@ -1,20 +1,21 @@
 MODULE Vnet;
 
-(* HTTP client with retries, pack splitting, negotiation and
-   parallel batch object fetch. *)
+(* HTTP client with retries, pack splitting and
+   negotiation. *)
 
-IMPORT Arc, Files, GO, Http, Json, Os, Strings, Sync, Time, Vcfg
-  , Vcol, Vpack, Vprog, Vsig, Vstore, Vvalid;
+IMPORT Files, GO, Http, Json, Os, Strings, Sync, Time, Vcfg, Vcol
+  , Vpack, Vprog, Vstore, Vvalid;
 
 CONST
   Retries* = 3;
   AskBatch* = 100000;
-  FetchBatch* = 1000;
+  (* a status: the answer came, its file was not written *)
+  DiskError* = -1;
   (* of one push pack: a broken upload is sent again *)
   PackMb = 8;
   Mb = 1048576;
   MaxStreams* = Vprog.Slots;
-  DefaultStreams = 6;
+  DefaultStreams = 8;
   AnswerMs = 300000;
   (* the server ends a request after 6 hours *)
   MaxUploadMs = 21600000;
@@ -29,22 +30,6 @@ TYPE
   PackListDesc* = RECORD
     head, tail, cur: PackNode;
     curIdx, len*: INTEGER
-  END;
-  FetchJob = POINTER TO FetchJobDesc;
-  FetchJobDesc = RECORD
-    sha: STRING;
-    idx: INTEGER;
-    corrupt: BOOLEAN;
-    err: GO.Error
-  END;
-  FetchCtx = POINTER TO FetchCtxDesc;
-  FetchCtxDesc = RECORD
-    r: Arc.Reader;
-    wantList: Vcol.StrList;
-    idxMap: Vcol.Map;
-    jobs, results: GO.Chan;
-    aborted: BOOLEAN;
-    mu: GO.Mutex
   END;
   (* The number in the environment variable name; FALSE if it
    is unset or no number. *)
@@ -146,8 +131,10 @@ BEGIN
   RETURN Strings.Text(sb)
 END ReadRespBody;
 
+(* disk: err comes from outFile, not from the network. *)
+
 PROCEDURE StreamRespFile(resp: Http.Response; outFile: Files.File
-  ; VAR err: GO.Error);
+  ; VAR disk: BOOLEAN; VAR err: GO.Error);
 
   VAR
     cl, got, n: INTEGER;
@@ -159,6 +146,7 @@ BEGIN
   IF err = NIL THEN
     err := Files.Truncate(outFile, 0)
   END;
+  disk := err # NIL;
   IF err = NIL THEN
     cl := Http.Length(resp);
     IF cl < 0 THEN
@@ -171,6 +159,7 @@ BEGIN
       err := Http.ReadBlock(resp, buf.b, n);
       IF (err = NIL) & (n > 0) THEN
         err := Files.WriteBlock(outFile, buf.b, n);
+        disk := err # NIL;
         IF err = NIL THEN
           Vprog.Received(n);
           got := got + n
@@ -190,6 +179,7 @@ PROCEDURE HttpRead*(req: Http.Request; timeoutMs: INTEGER;
 
   VAR
     resp: Http.Response;
+    disk: BOOLEAN;
 
 BEGIN
   status := 0;
@@ -198,19 +188,24 @@ BEGIN
   IF err = NIL THEN
     status := Http.Status(resp);
     IF (outFile # NIL) & (status < 400) THEN
-      StreamRespFile(resp, outFile, err)
+      StreamRespFile(resp, outFile, disk, err);
+      IF disk THEN
+        status := DiskError
+      END
     ELSE
       body := ReadRespBody(resp, err)
     END
   END
 END HttpRead;
 
-(* Worth another try: the network or a busy server. *)
+(* Worth another try: the network or a busy server, not a
+   full disk here. *)
 
 PROCEDURE IsTransient*(status: INTEGER; err: GO.Error): BOOLEAN;
 BEGIN
   RETURN (status = 502) OR (status = 503) OR (status = 504) OR ((
-    err # NIL) & (Http.IsNetwork(err) OR Http.IsTimeout(err)))
+    status # DiskError) & (err # NIL) & (Http.IsNetwork(err) OR
+    Http.IsTimeout(err)))
 END IsTransient;
 
 PROCEDURE NetworkReason*(err: GO.Error): STRING;
@@ -253,11 +248,29 @@ BEGIN
     "...")
 END RetryNote;
 
-PROCEDURE RetrySleep(attempt, status: INTEGER; err: GO.Error);
+(* quit may be NIL: nothing to quit. *)
+
+PROCEDURE Quit(quit: Sync.AtomicBool): BOOLEAN;
+  RETURN (quit # NIL) & Sync.LoadBool(quit)
+END Quit;
+
+(* Say why, then wait for the next try; quit ends the
+   wait. *)
+
+PROCEDURE Pause(attempt, status: INTEGER; err: GO.Error; quit:
+  Sync.AtomicBool);
+
+  VAR
+    waited: INTEGER;
+
 BEGIN
   RetryNote(attempt, status, err);
-  Time.Sleep(RetryMs(attempt))
-END RetrySleep;
+  waited := 0;
+  WHILE (waited < RetryMs(attempt)) & ~Quit(quit) DO
+    Time.Sleep(50);
+    waited := waited + 50
+  END
+END Pause;
 
 PROCEDURE Get*(url: STRING; timeoutMs: INTEGER; outFile: Files.
   File; VAR status: INTEGER; VAR body: STRING; VAR err: GO.Error)
@@ -285,14 +298,20 @@ BEGIN
     IF (attempt >= Retries) OR ~IsTransient(status, err) THEN
       done := TRUE
     ELSE
-      RetrySleep(attempt, status, err);
+      Pause(attempt, status, err, NIL);
       INC(attempt)
     END
   END
 END Get;
 
-PROCEDURE Post*(url, data, ctype: STRING; outFile: Files.File;
-  VAR status: INTEGER; VAR body: STRING; VAR err: GO.Error);
+(* POST data with up to Retries tries. When quit is set, no
+   new try starts and the wait between tries ends; status is
+   then 0 if nothing was sent. cancel breaks a running try.
+   quit and cancel may be NIL. *)
+
+PROCEDURE PostTo*(url, data, ctype: STRING; outFile: Files.File;
+  quit: Sync.AtomicBool; cancel: Http.Cancel; VAR status: INTEGER
+  ; VAR body: STRING; VAR err: GO.Error);
 
   VAR
     attempt: INTEGER;
@@ -300,8 +319,11 @@ PROCEDURE Post*(url, data, ctype: STRING; outFile: Files.File;
     done: BOOLEAN;
 
 BEGIN
+  status := 0;
+  body := "";
+  err := NIL;
   attempt := 1;
-  done := FALSE;
+  done := Quit(quit);
   WHILE ~done DO
     status := 0;
     body := "";
@@ -309,15 +331,24 @@ BEGIN
     req := MakeRequest("POST", url, data, err);
     IF err = NIL THEN
       Http.SetHeader(req, "Content-Type", ctype);
+      Http.SetCancel(req, cancel);
       HttpRead(req, 300000, outFile, status, body, err)
     END;
-    IF (attempt >= Retries) OR ~IsTransient(status, err) THEN
+    IF (attempt >= Retries) OR ~IsTransient(status, err) OR Quit(
+      quit) THEN
       done := TRUE
     ELSE
-      RetrySleep(attempt, status, err);
-      INC(attempt)
+      Pause(attempt, status, err, quit);
+      INC(attempt);
+      done := Quit(quit)
     END
   END
+END PostTo;
+
+PROCEDURE Post*(url, data, ctype: STRING; outFile: Files.File;
+  VAR status: INTEGER; VAR body: STRING; VAR err: GO.Error);
+BEGIN
+  PostTo(url, data, ctype, outFile, NIL, NIL, status, body, err)
 END Post;
 
 (* The wait for the answer starts with the upload, not after
@@ -340,15 +371,11 @@ BEGIN
   RETURN ms
 END UploadMs;
 
-PROCEDURE Quit(quit: Sync.AtomicBool): BOOLEAN;
-  RETURN Sync.LoadBool(quit)
-END Quit;
-
 (* One try of PostFile. *)
 
-PROCEDURE SendFile(url, filePath, ctype: STRING; progress: Http.
-  Progress; VAR status: INTEGER; VAR body: STRING; VAR err: GO.
-  Error);
+PROCEDURE SendFile(url, filePath, ctype: STRING; slot: INTEGER;
+  cancel: Http.Cancel; VAR status: INTEGER; VAR body: STRING;
+  VAR err: GO.Error);
 
   VAR
     req: Http.Request;
@@ -362,23 +389,24 @@ BEGIN
     err := Http.BodyFile(req, filePath);
     IF err = NIL THEN
       Http.SetHeader(req, "Content-Type", ctype);
-      Http.SetProgress(req, progress);
+      Http.SetProgressId(req, Vprog.SlotSent, slot);
+      Http.SetCancel(req, cancel);
       HttpRead(req, UploadMs(filePath), NIL, status, body, err)
     END
   END
 END SendFile;
 
-(* POST a file with the retries of Post. progress and slot
-   name the part of the bar this upload draws. When quit is
-   set, no new try starts and the wait between tries ends;
-   status is then 0 if nothing was sent. *)
+(* POST a file with the retries of Post. slot names the part
+   of the bar this upload draws. When quit is set, no new try
+   starts and the wait between tries ends; status is then 0 if
+   nothing was sent. cancel breaks a running try. *)
 
-PROCEDURE PostFile*(url, filePath, ctype: STRING; progress: Http.
-  Progress; slot: INTEGER; quit: Sync.AtomicBool; VAR status:
-  INTEGER; VAR body: STRING; VAR err: GO.Error);
+PROCEDURE PostFile*(url, filePath, ctype: STRING; slot: INTEGER;
+  quit: Sync.AtomicBool; cancel: Http.Cancel; VAR status: INTEGER
+  ; VAR body: STRING; VAR err: GO.Error);
 
   VAR
-    attempt, waited: INTEGER;
+    attempt: INTEGER;
     done: BOOLEAN;
 
 BEGIN
@@ -388,18 +416,14 @@ BEGIN
   attempt := 1;
   done := Quit(quit);
   WHILE ~done DO
-    SendFile(url, filePath, ctype, progress, status, body, err);
+    SendFile(url, filePath, ctype, slot, cancel, status, body,
+      err);
     IF (attempt >= Retries) OR ~IsTransient(status, err) OR Quit(
       quit) THEN
       done := TRUE
     ELSE
       Vprog.ResetSlot(slot);
-      RetryNote(attempt, status, err);
-      waited := 0;
-      WHILE (waited < RetryMs(attempt)) & ~Quit(quit) DO
-        Time.Sleep(50);
-        waited := waited + 50
-      END;
+      Pause(attempt, status, err, quit);
       INC(attempt);
       done := Quit(quit)
     END
@@ -816,297 +840,5 @@ BEGIN
     wanted := Vcol.SortedKeys(wantMap)
   END
 END ToPull;
-
-PROCEDURE StorePacked*(sha: STRING; r: Arc.Reader; entryIdx:
-  INTEGER; VAR corrupt: BOOLEAN; VAR err: GO.Error);
-
-  VAR
-    tmp, dst, msg: STRING;
-    chkF: Files.File;
-    ierr, derr: GO.Error;
-
-BEGIN
-  corrupt := FALSE;
-  tmp := "";
-  err := Files.MakeDirAll(Vstore.ObjectsDir);
-  IF err = NIL THEN
-    tmp := Vcol.Cat(Vstore.ObjectsDir, "/.in.") + Vstore.NextTag(
-      ) + ".tmp";
-    err := Arc.Extract(r, entryIdx, tmp);
-    IF err # NIL THEN
-      msg := GO.Text(err);
-      IF Strings.Contains(msg, "zip:") OR Strings.Contains(msg,
-        "flate:") OR Strings.Contains(msg, "EOF") THEN
-        corrupt := TRUE;
-        err := NIL
-      END
-    ELSE
-      Vprog.Received(Arc.Size(r, entryIdx));
-      chkF := Files.Open(tmp, err);
-      IF err = NIL THEN
-        IF ~Vvalid.StreamOk(sha, chkF) THEN
-          corrupt := TRUE
-        END;
-        ierr := Files.Close(chkF)
-      END
-    END
-  END;
-  IF (err = NIL) & ~corrupt THEN
-    dst := Vstore.ObjPath(sha);
-    IF ~Files.Exists(dst) THEN
-      err := Files.MakeDirAll(Files.Dir(dst));
-      IF err = NIL THEN
-        Vstore.MarkUnsynced(dst);
-        err := Vstore.Rename(tmp, dst);
-        IF (err # NIL) & Files.Exists(dst) THEN
-          err := NIL
-        END
-      END
-    END
-  END;
-  IF (tmp # "") & Files.Exists(tmp) THEN
-    derr := Files.Remove(tmp)
-  END
-END StorePacked;
-
-PROCEDURE FetchAborted(ctx: FetchCtx): BOOLEAN;
-
-  VAR
-    stop: BOOLEAN;
-
-BEGIN
-  GO.Lock(ctx.mu);
-  stop := ctx.aborted;
-  GO.Unlock(ctx.mu);
-  RETURN stop
-END FetchAborted;
-
-PROCEDURE SetFetchAborted(ctx: FetchCtx);
-BEGIN
-  GO.Lock(ctx.mu);
-  ctx.aborted := TRUE;
-  GO.Unlock(ctx.mu)
-END SetFetchAborted;
-
-PROCEDURE FetchFeeder(ctx: FetchCtx);
-
-  VAR
-    i, n, idx: INTEGER;
-    sha: STRING;
-    job: FetchJob;
-    ok: BOOLEAN;
-
-BEGIN
-  n := Vcol.ListLen(ctx.wantList);
-  i := 0;
-  WHILE (i < n) & ~FetchAborted(ctx) & ~Vsig.Stopped() DO
-    sha := Vcol.ListGet(ctx.wantList, i);
-    ok := Vcol.GetInt(ctx.idxMap, sha, idx);
-    NEW(job);
-    job.sha := sha;
-    job.idx := idx;
-    GO.Send(ctx.jobs, job);
-    INC(i)
-  END;
-  GO.Close(ctx.jobs)
-END FetchFeeder;
-
-PROCEDURE FetchWorker(ctx: FetchCtx);
-
-  VAR
-    job: FetchJob;
-
-BEGIN
-  WHILE GO.Receive(ctx.jobs, job) DO
-    IF ~FetchAborted(ctx) & ~Vsig.Stopped() THEN
-      StorePacked(job.sha, ctx.r, job.idx, job.corrupt, job.err);
-      Vprog.Add();
-      GO.Send(ctx.results, job)
-    END
-  END;
-  job := NIL;
-  GO.Send(ctx.results, job)
-END FetchWorker;
-
-PROCEDURE FetchBatchRun(remote: STRING; batch: Vcol.StrList; part
-  : STRING; VAR status: INTEGER; VAR respBody: STRING; VAR err:
-  GO.Error): INTEGER;
-
-  VAR
-    obj: Json.Node;
-    tmpF: Files.File;
-    tmpPath, name, sha: STRING;
-    cerr, derr: GO.Error;
-    i, nWant, gotCnt, nw, doneCnt: INTEGER;
-    r: Arc.Reader;
-    wantMap, idxMap: Vcol.Map;
-    gotList: Vcol.StrList;
-    ctx: FetchCtx;
-    job: FetchJob;
-    ok, badCorrupt: BOOLEAN;
-    badSha: STRING;
-    badErr: GO.Error;
-
-BEGIN
-  status := 0;
-  respBody := "";
-  gotCnt := 0;
-  obj := Json.NewObj();
-  Json.Set(obj, "objects", BuildShaArray(batch, 0, Vcol.ListLen(
-    batch)));
-  tmpF := Files.TempFile(Vstore.VcsDir, "fetch-*.tmp", err);
-  IF err # NIL THEN
-    Vstore.Fail("Error: " + Vstore.FormatErr(err))
-  END;
-  tmpPath := Files.Name(tmpF);
-  Vprog.Open("download" + part, 0, "B");
-  Post(remote + "/fetch", Json.Text(obj, {1}), "application/json"
-    , tmpF, status, respBody, err);
-  Vprog.Close;
-  cerr := Files.Close(tmpF);
-  IF (err # NIL) OR (status >= 400) THEN
-    derr := Files.Remove(tmpPath)
-  ELSE
-    r := Arc.Open(tmpPath, err);
-    IF err # NIL THEN
-      derr := Files.Remove(tmpPath);
-      Vprog.Clear();
-      Vstore.Fail(Vcol.Cat("Error: server returned invalid ",
-        "archive. HEAD not updated."))
-    END;
-    Vsig.EnterPool;
-    wantMap := Vcol.NewMap();
-    nWant := Vcol.ListLen(batch);
-    FOR i := 0 TO nWant - 1 DO
-      Vcol.PutSet(wantMap, Vcol.ListGet(batch, i))
-    END;
-    idxMap := Vcol.NewMap();
-    gotList := Vcol.NewList();
-    FOR i := 0 TO Arc.Count(r) - 1 DO
-      name := Arc.Name(r, i);
-      IF Strings.HasPrefix(name, "objects/") THEN
-        sha := Strings.Slice(name, 8, LEN(name));
-        IF Vcol.Has(wantMap, sha) & ~Vcol.Has(idxMap, sha) THEN
-          Vcol.PutInt(idxMap, sha, i);
-          Vcol.ListAdd(gotList, sha)
-        END
-      END
-    END;
-    gotCnt := Vcol.ListLen(gotList);
-    badCorrupt := FALSE;
-    badErr := NIL;
-    IF gotCnt > 0 THEN
-      NEW(ctx);
-      ctx.r := r;
-      ctx.wantList := gotList;
-      ctx.idxMap := idxMap;
-      nw := Vstore.Workers;
-      IF gotCnt < nw THEN
-        nw := gotCnt
-      END;
-      GO.Open(ctx.jobs, nw * 2);
-      GO.Open(ctx.results, nw * 2);
-      Vprog.Open("checking objects" + part, gotCnt, "obj");
-      FOR i := 1 TO nw DO
-        GO.Spawn1(FetchWorker, ctx)
-      END;
-      GO.Spawn1(FetchFeeder, ctx);
-      doneCnt := 0;
-      WHILE doneCnt < nw DO
-        ok := GO.Receive(ctx.results, job);
-        IF job = NIL THEN
-          INC(doneCnt)
-        ELSIF job.corrupt THEN
-          IF ~badCorrupt & (badErr = NIL) THEN
-            badCorrupt := TRUE;
-            badSha := job.sha
-          END;
-          SetFetchAborted(ctx)
-        ELSIF job.err # NIL THEN
-          IF ~badCorrupt & (badErr = NIL) THEN
-            badErr := job.err
-          END;
-          SetFetchAborted(ctx)
-        END
-      END;
-      Vprog.Close
-    END;
-    cerr := Arc.CloseReader(r);
-    derr := Files.Remove(tmpPath);
-    Vsig.LeavePool;
-    IF Vsig.Stopped() THEN
-      Vsig.AbortIfStopped
-    ELSIF badCorrupt THEN
-      Vprog.Clear();
-      Vstore.Fail("Error: object " + Strings.Slice(badSha, 0, 12
-        ) + " from the server is damaged. HEAD not updated.")
-    ELSIF badErr # NIL THEN
-      Vstore.Fail("Error: " + Vstore.FormatErr(badErr))
-    END
-  END;
-  RETURN gotCnt
-END FetchBatchRun;
-
-PROCEDURE FetchObjects*(remote: STRING; wanted: Vcol.StrList;
-  VAR status: INTEGER; VAR respBody: STRING; VAR err: GO.Error);
-
-  VAR
-    valid: Vcol.StrList;
-    seen: Vcol.Map;
-    i, j, n, endIdx, nBatches, bIdx, lost, got: INTEGER;
-    s, of, part: STRING;
-    batch: Vcol.StrList;
-
-BEGIN
-  status := 200;
-  respBody := "";
-  err := NIL;
-  valid := Vcol.NewList();
-  seen := Vcol.NewMap();
-  FOR i := 0 TO Vcol.ListLen(wanted) - 1 DO
-    s := Vcol.ListGet(wanted, i);
-    IF Vvalid.IsSha(s) & ~Vcol.Has(seen, s) THEN
-      Vcol.PutSet(seen, s);
-      Vcol.ListAdd(valid, s)
-    END
-  END;
-  n := Vcol.ListLen(valid);
-  nBatches := (n + FetchBatch - 1) DIV FetchBatch;
-  lost := 0;
-  bIdx := 0;
-  i := 0;
-  WHILE (i < n) & (err = NIL) & (status < 400) DO
-    INC(bIdx);
-    endIdx := i + FetchBatch;
-    IF endIdx > n THEN
-      endIdx := n
-    END;
-    batch := Vcol.NewList();
-    FOR j := i TO endIdx - 1 DO
-      Vcol.ListAdd(batch, Vcol.ListGet(valid, j))
-    END;
-    IF nBatches > 1 THEN
-      of := Strings.IntToStr(bIdx) + "/" + Strings.IntToStr(
-        nBatches);
-      part := " " + of
-    ELSE
-      of := "";
-      part := ""
-    END;
-    got := FetchBatchRun(remote, batch, part, status, respBody,
-      err);
-    IF (err = NIL) & (status < 400) THEN
-      lost := lost + (Vcol.ListLen(batch) - got);
-      IF (of # "") & ~Vprog.Shown() THEN
-        Vstore.PrintLn("  batch " + of + " fetched")
-      END
-    END;
-    i := endIdx
-  END;
-  IF (err = NIL) & (status < 400) & (lost > 0) THEN
-    Vstore.Fail("Error: " + Strings.IntToStr(lost) +
-      " objects missing after fetch. HEAD not updated.")
-  END
-END FetchObjects;
 
 END Vnet.

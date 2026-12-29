@@ -684,14 +684,20 @@ BEGIN
 END MetaRow;
 
 (* The integer under key of the object node. *)
+(* The number key of node, "?" if it was not counted. *)
 
 PROCEDURE IntText(node: Json.Node; key: STRING): STRING;
 
   VAR
+    text: STRING;
     ok: BOOLEAN;
 
 BEGIN
-  RETURN Strings.IntToStr(Json.Int(Json.Get(node, key), ok))
+  text := "?";
+  IF Json.Has(node, key) THEN
+    text := Strings.IntToStr(Json.Int(Json.Get(node, key), ok))
+  END;
+  RETURN text
 END IntText;
 
 PROCEDURE CommitBody(repo, sha: STRING; d: Json.Node): STRING;

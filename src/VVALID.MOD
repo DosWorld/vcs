@@ -236,8 +236,13 @@ BEGIN
   RETURN b.left >= 0
 END Spend;
 
+(* f, from its position, begins with a zlib stream of data
+   whose SHA-256 is sha. With useBudget the data count against
+   b. size, crc: of the data; used: bytes of the stream. *)
+
 PROCEDURE VerifyFile*(sha: STRING; f: Files.File; VAR b: Budget;
-  useBudget: BOOLEAN; VAR tooLarge: BOOLEAN): BOOLEAN;
+  useBudget: BOOLEAN; VAR tooLarge: BOOLEAN; VAR size, crc, used
+  : INTEGER): BOOLEAN;
 
   VAR
     r: Flate.Reader;
@@ -249,6 +254,9 @@ PROCEDURE VerifyFile*(sha: STRING; f: Files.File; VAR b: Budget;
 
 BEGIN
   tooLarge := FALSE;
+  size := 0;
+  crc := 0;
+  used := 0;
   ok := FALSE;
   IF IsSha(sha) & (f # NIL) THEN
     r := Flate.NewReader(f, err);
@@ -259,11 +267,14 @@ BEGIN
         err := Flate.Read(r, buf.b, n);
         IF (err = NIL) & (n > 0) THEN
           Hash.Write(h, buf.b, n);
+          crc := Hash.Crc32(buf.b, n, crc);
+          size := size + n;
           IF useBudget & ~Spend(b, n) THEN
             tooLarge := TRUE
           END
         END
       UNTIL (err # NIL) OR (n = 0) OR tooLarge;
+      used := Flate.Consumed(r);
       cerr := Flate.CloseReader(r);
       ok := ~tooLarge & (err = NIL) & (cerr = NIL) & (Hash.SumHex
         (h) = sha)
@@ -276,11 +287,12 @@ PROCEDURE StreamOk*(sha: STRING; f: Files.File): BOOLEAN;
 
   VAR
     b: Budget;
+    size, crc, used: INTEGER;
     tooLarge: BOOLEAN;
 
 BEGIN
   BudgetInit(b, 0);
-  RETURN VerifyFile(sha, f, b, FALSE, tooLarge)
+  RETURN VerifyFile(sha, f, b, FALSE, tooLarge, size, crc, used)
 END StreamOk;
 
 PROCEDURE ReadSmallFile*(f: Files.File; limit: INTEGER; VAR data

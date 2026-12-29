@@ -45,25 +45,59 @@ def child_env():
 
 
 class Signals(unittest.TestCase):
-    def test_cli_network_wait(self):
+    def stop_client(self, *sigs, before=None):
+        """Send sigs to a client that waits for the network;
+        (exit code, output)."""
         port, accepted = hanging_server()
         proc = subprocess.Popen(
             [*client(), "repos",
              f"http://127.0.0.1:{port}"],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, text=True,
-            env=child_env(), creationflags=GROUP)
+            env=child_env(), creationflags=GROUP,
+            preexec_fn=before)
         try:
             self.assertTrue(accepted.wait(20))
-            time.sleep(0.3)
-            t = time.monotonic()
-            os.kill(proc.pid, STOP)
+            for sig in sigs:
+                time.sleep(0.3)
+                self.assertIsNone(proc.poll())
+                t = time.monotonic()
+                os.kill(proc.pid, sig)
             out = proc.communicate(timeout=10)[0]
         finally:
             proc.kill()
         self.assertLess(time.monotonic() - t, 5)
-        self.assertEqual(proc.returncode, STOP_CODE, out)
+        return proc.returncode, out
+
+    def test_cli_network_wait(self):
+        code, out = self.stop_client(STOP)
+        self.assertEqual(code, STOP_CODE, out)
         self.assertIn("Operation cancelled", out)
+
+    @unittest.skipIf(WIN, "POSIX signals")
+    def test_each_signal(self):
+        for sig, code, name in ((signal.SIGINT, 130, "Ctrl+C"),
+                                (signal.SIGHUP, 129, "SIGHUP"),
+                                (signal.SIGTERM, 143, "SIGTERM")):
+            with self.subTest(name):
+                # it may be ignored here already
+                got, out = self.stop_client(
+                    sig, before=lambda: signal.signal(
+                        sig, signal.SIG_DFL))
+                self.assertEqual(got, code, out)
+                self.assertIn(f"cancelled ({name})", out)
+
+    @unittest.skipIf(WIN, "POSIX signals")
+    def test_ignored_at_start(self):
+        """nohup, and a shell job started with &."""
+        def ignore():
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+        got, out = self.stop_client(
+            signal.SIGHUP, signal.SIGINT, signal.SIGTERM,
+            before=ignore)
+        self.assertEqual(got, 143, out)
+        self.assertIn("cancelled (SIGTERM)", out)
 
     def test_server_stops(self):
         port = free_port()

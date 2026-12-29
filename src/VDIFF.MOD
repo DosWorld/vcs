@@ -22,7 +22,7 @@ TYPE
   END;
   PairList* = POINTER TO PairListDesc;
   PairListDesc* = RECORD
-    head*, tail*: PairNode;
+    head*: PairNode;
     cur: PairNode;
     curIdx, len: INTEGER
   END;
@@ -84,26 +84,6 @@ BEGIN
   RETURN n
 END PairLen;
 
-PROCEDURE PairAdd*(p: PairList; x, y: INTEGER);
-
-  VAR
-    nd: PairNode;
-
-BEGIN
-  ASSERT(p # NIL);
-  NEW(nd);
-  nd.x := x;
-  nd.y := y;
-  IF p.head = NIL THEN
-    p.head := nd;
-    p.tail := nd
-  ELSE
-    p.tail.next := nd;
-    p.tail := nd
-  END;
-  INC(p.len)
-END PairAdd;
-
 PROCEDURE PairPrepend(p: PairList; x, y: INTEGER);
 
   VAR
@@ -116,9 +96,6 @@ BEGIN
   nd.y := y;
   nd.next := p.head;
   p.head := nd;
-  IF p.tail = NIL THEN
-    p.tail := nd
-  END;
   p.cur := NIL;
   INC(p.len)
 END PairPrepend;

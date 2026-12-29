@@ -150,6 +150,32 @@ flowchart TD
 | temp files  | push-*.tmp left by a killed run are        |
 |             | removed by the next push                   |
 
+## Parallel fetch (task 150)
+
+```mermaid
+sequenceDiagram
+  participant M as main (VFETCH)
+  participant W as streams (1..4)
+  participant S as vcs-server
+  M->>W: queue of batches of 250 under a mutex
+  par each stream
+    W->>S: POST /fetch
+    S-->>W: archive into fetch-*.tmp
+    W->>M: reply over a channel (capacity: streams)
+  end
+  M->>M: check and store (8 workers), remove temp
+  W->>M: NIL, the last reply of a stream
+  M->>M: all NIL: report, Vstore.Fail if needed
+```
+
+| Event          | Behaviour                                |
+|----------------|------------------------------------------|
+| network,       | batch back in the queue, stream ends;    |
+| 502-504        | the last stream reports it, but tries    |
+|                | again if a batch came through meanwhile  |
+| other failure  | main: quit, Http.CancelNow, wait for NIL |
+| stop signal    | a watcher goroutine does the same        |
+
 ## Working copy root and scope (task 149)
 
 ```mermaid
@@ -191,7 +217,8 @@ tables below, are of the removed Python version (e48abc74).
 | VCFG.MOD    | vcsrepo: config.json, remote, user, token    |
 | VSCAN.MOD   | vcsrepo: .myvcsignore, Regexp.Match, INDEX   |
 | VWORK.MOD   | vcsrepo: TARGET journal, materialize, resume |
-| VNET.MOD    | vcsrepo: HTTP retries, missing/since, fetch  |
+| VNET.MOD    | vcsrepo: HTTP retries, missing/since, packs  |
+| VFETCH.MOD  | vcsrepo: fetch of pull and clone             |
 | VDIFF.MOD   | difflib: Myers O((N+M)D) unified diff        |
 | VMERGE.MOD  | vcsmerge: 3-way merge, conflict markers      |
 | VREBASE.MOD | vcsrebase: pull rebase, --continue, --abort  |
@@ -502,8 +529,8 @@ both are computed again from the data.
 | --convert, per repository                             |
 |-------------------------------------------------------|
 | lock storage, recover journals, then: skip if every   |
-| object has the field; reserve size + 40 an object +   |
-| 64 KB with zeros; copy, checking each object (zlib    |
+| object has the field; is size + 40 an object + 64 KB  |
+| free on the disk; copy, checking each object (zlib    |
 | form, SHA-256, no trailing bytes) and each other      |
 | entry; sync; read back and compare comment, names,    |
 | SHA-256 of each object, the other entries; replace    |

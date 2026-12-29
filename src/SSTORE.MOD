@@ -38,7 +38,6 @@ TYPE
   SourceList* = POINTER TO SourceListDesc;
   SourceListDesc* = RECORD
     head, tail: SourceNode;
-    len: INTEGER;
     pack: BOOLEAN;
     arcToClose: Arc.Reader;
     idxToClose: Sidx.Archive
@@ -57,19 +56,6 @@ BEGIN
   RETURN sl
 END NewSources;
 
-PROCEDURE SourceCount*(sl: SourceList): INTEGER;
-
-  VAR
-    n: INTEGER;
-
-BEGIN
-  n := 0;
-  IF sl # NIL THEN
-    n := sl.len
-  END;
-  RETURN n
-END SourceCount;
-
 PROCEDURE AddNode(sl: SourceList; nd: SourceNode);
 BEGIN
   ASSERT(sl # NIL);
@@ -79,8 +65,7 @@ BEGIN
   ELSE
     sl.tail.next := nd;
     sl.tail := nd
-  END;
-  INC(sl.len)
+  END
 END AddNode;
 
 PROCEDURE AddBytes*(sl: SourceList; sha, rawZlib: STRING);
@@ -218,23 +203,55 @@ PROCEDURE RewriteTmpPath*(zipPath: STRING): STRING;
     ) + "." + Strings.IntToStr(Os.Pid()) + ".tmp")
 END RewriteTmpPath;
 
+(* Make the names in the folder of path durable: a rename or
+   a removal in it survives a power loss from here on. Windows
+   does this itself and opens no folder. *)
+
+PROCEDURE SyncDir(path: STRING): GO.Error;
+
+  VAR
+    f: Files.File;
+    err, cerr: GO.Error;
+
+BEGIN
+  err := NIL;
+  IF Os.Goos() # "windows" THEN
+    f := Files.Open(Files.Dir(path), err);
+    IF err = NIL THEN
+      err := Files.Sync(f);
+      cerr := Files.Close(f);
+      IF (err # NIL) & Strings.HasSuffix(GO.Text(err),
+        "invalid argument") THEN
+        (* a file system that cannot do it *)
+        err := NIL
+      END
+    END
+  END;
+  RETURN err
+END SyncDir;
+
+(* The whole journal of zipPath; FALSE with err NIL: there is
+   none, or a broken one, written before the archive was
+   touched. err: it cannot be read, so it must be kept. *)
+
 PROCEDURE ReadJournal*(zipPath: STRING; VAR offset: INTEGER; VAR
-  tail: STRING): BOOLEAN;
+  tail: STRING; VAR err: GO.Error): BOOLEAN;
 
   VAR
     jpath, data: STRING;
     info: Files.Info;
-    err: GO.Error;
     start, endPos, cLen: INTEGER;
     ok, found: BOOLEAN;
 
 BEGIN
   offset := 0;
   tail := "";
+  err := NIL;
   ok := FALSE;
   jpath := JournalPath(zipPath);
   IF Files.Exists(jpath) & Files.Exists(zipPath) THEN
-    IF Files.Stat(zipPath, info) = NIL THEN
+    err := Files.Stat(zipPath, info);
+    IF err = NIL THEN
       data := Files.ReadText(jpath, err);
       IF (err = NIL) & (LEN(data) >= 30) THEN
         offset := Sidx.GetU64(data, 0);
@@ -285,7 +302,7 @@ BEGIN
   err := NIL;
   jpath := JournalPath(zipPath);
   IF Files.Exists(jpath) THEN
-    IF ReadJournal(zipPath, offset, tail) THEN
+    IF ReadJournal(zipPath, offset, tail, err) THEN
       f := Files.OpenRW(zipPath, err);
       IF err = NIL THEN
         err := Files.Truncate(f, offset);
@@ -308,7 +325,10 @@ BEGIN
       END
     END;
     IF err = NIL THEN
-      err := Files.Remove(jpath)
+      err := Files.Remove(jpath);
+      IF err = NIL THEN
+        err := SyncDir(jpath)
+      END
     END
   END;
   RETURN err
@@ -358,8 +378,10 @@ PROCEDURE OpenReadOnly*(zipPath: STRING; VAR err: GO.Error): Sidx
 
 BEGIN
   res := NIL;
-  IF ~ReadJournal(zipPath, offset, tail) THEN
-    res := Sidx.Open(zipPath, err)
+  IF ~ReadJournal(zipPath, offset, tail, err) THEN
+    IF err = NIL THEN
+      res := Sidx.Open(zipPath, err)
+    END
   ELSE
     tmpF := Files.TempFile("", "vcs-ro-*.zip", err);
     IF err = NIL THEN
@@ -652,8 +674,8 @@ BEGIN
   END;
   IF err = NIL THEN
     Vvalid.BudgetInit(b, 0);
-    IF ~Sblob.Check(nd.sha, f, b, FALSE, buf, meta, tooLarge, err
-      ) & (err = NIL) THEN
+    IF ~Sblob.Check(nd.sha, f, b, FALSE, meta, tooLarge, err) & (
+      err = NIL) THEN
       err := Sidx.BadZip("object " + nd.sha + " is corrupted")
     END
   END
@@ -913,57 +935,25 @@ BEGIN
   END
 END WriteEndRecords;
 
-(* Zeros up to size bytes of the new file f, so that the
-   space is known to be there; f is left at its start. *)
-
-PROCEDURE Reserve(f: Files.File; size: INTEGER; VAR err: GO.Error
-  );
-
-  VAR
-    buf: Vcol.IoBuf;
-    n: INTEGER;
-
-BEGIN
-  err := NIL;
-  buf := Vcol.NewBuf();
-  WHILE (err = NIL) & (size > 0) DO
-    n := LEN(buf.b);
-    IF n > size THEN
-      n := size
-    END;
-    err := Files.WriteBlock(f, buf.b, n);
-    size := size - n
-  END;
-  IF err = NIL THEN
-    err := Files.Seek(f, 0)
-  END
-END Reserve;
-
 (* Write a new archive of sources with the given comment to
-   the file tmp; reserve > 0: take that much disk space
-   first. The sources stay open; on an error tmp is gone. A
-   pack is a temporary file: it is not synced. *)
+   the file tmp. The sources stay open; on an error tmp is
+   gone. A pack is a temporary file: it is not synced. *)
 
 PROCEDURE Build*(tmp: STRING; sources: SourceList; comment:
-  STRING; reserve: INTEGER): GO.Error;
+  STRING): GO.Error;
 
   VAR
     cdBytes: STRING;
     f: Files.File;
     cdSb: Strings.Builder;
-    cnt, cdOff, endPos: INTEGER;
+    cnt, cdOff: INTEGER;
     err, cerr, rerr: GO.Error;
 
 BEGIN
   f := Files.Create(tmp, err);
   IF err = NIL THEN
     cdSb := Strings.NewBuilder();
-    IF reserve > 0 THEN
-      Reserve(f, reserve, err)
-    END;
-    IF err = NIL THEN
-      WriteEntries(f, sources, 0, cdSb, cnt, err)
-    END;
+    WriteEntries(f, sources, 0, cdSb, cnt, err);
     IF err = NIL THEN
       cdOff := Files.Pos(f, err)
     END;
@@ -973,12 +963,6 @@ BEGIN
     END;
     IF err = NIL THEN
       WriteEndRecords(f, cnt, LEN(cdBytes), cdOff, comment, err)
-    END;
-    IF (err = NIL) & (reserve > 0) THEN
-      endPos := Files.Pos(f, err);
-      IF err = NIL THEN
-        err := Files.Truncate(f, endPos)
-      END
     END;
     IF (err = NIL) & ((sources = NIL) OR ~sources.pack) THEN
       err := Files.Sync(f)
@@ -1004,6 +988,9 @@ PROCEDURE Replace*(tmp, zipPath: STRING): GO.Error;
 
 BEGIN
   err := Sidx.MoveOver(tmp, zipPath);
+  IF err = NIL THEN
+    err := SyncDir(zipPath)
+  END;
   IF Files.Exists(tmp) THEN
     rerr := Files.Remove(tmp)
   END;
@@ -1025,7 +1012,7 @@ BEGIN
   END;
   IF err = NIL THEN
     tmp := RewriteTmpPath(zipPath);
-    err := Build(tmp, sources, "HEAD:" + head, 0)
+    err := Build(tmp, sources, "HEAD:" + head)
   END;
   CloseSources(sources);
   IF err = NIL THEN
@@ -1097,6 +1084,10 @@ BEGIN
     IF err = NIL THEN
       err := Sidx.MoveOver(jtmp, jpath)
     END;
+    IF err = NIL THEN
+      (* before the archive is touched *)
+      err := SyncDir(jpath)
+    END;
     IF Files.Exists(jtmp) THEN
       rerr := Files.Remove(jtmp)
     END
@@ -1114,11 +1105,16 @@ PROCEDURE Append*(zipPath: STRING; sources: SourceList; head:
     tail, oldCd, newCd: STRING;
     newCdSb: Strings.Builder;
     repaired: BOOLEAN;
+    info: Files.Info;
     err, cerr, recErr: GO.Error;
 
 BEGIN
-  IF ~Files.Exists(zipPath) THEN
+  err := Files.Stat(zipPath, info);
+  IF Vvalid.NotExist(err) THEN
     err := Rewrite(zipPath, sources, head)
+  ELSIF err # NIL THEN
+    (* it may be there: a new one must not replace it *)
+    CloseSources(sources)
   ELSE
     err := Recover(zipPath, repaired);
     IF err = NIL THEN
@@ -1176,7 +1172,11 @@ BEGIN
         END;
         CloseSources(sources);
         IF err = NIL THEN
-          err := Files.Remove(JournalPath(zipPath))
+          err := Files.Remove(JournalPath(zipPath));
+          IF err = NIL THEN
+            (* else a power loss could undo the push *)
+            err := SyncDir(zipPath)
+          END
         ELSE
           recErr := Recover(zipPath, repaired)
         END

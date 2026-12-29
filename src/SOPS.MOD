@@ -764,12 +764,10 @@ PROCEDURE Verify(p: Pack; tmp: STRING; VAR b: Vvalid.Budget; VAR
     i: INTEGER;
     ok: BOOLEAN;
     meta: Sblob.Meta;
-    buf: Vcol.IoBuf;
     cerr: GO.Error;
 
 BEGIN
   names := Vcol.SortedKeys(p.objects);
-  buf := Vcol.NewBuf();
   i := 0;
   WHILE (err = NIL) & (bad = "") & ~tooLarge & (i < Vcol.ListLen(
     names)) DO
@@ -784,10 +782,10 @@ BEGIN
         ok := FALSE
       END;
       IF ok & (err = NIL) THEN
-        f := Files.OpenRW(tmp, err);
+        f := Files.Open(tmp, err);
         IF err = NIL THEN
-          ok := Sblob.Check(name, f, b, TRUE, buf, meta, tooLarge
-            , err);
+          ok := Sblob.Check(name, f, b, TRUE, meta, tooLarge, err
+            );
           IF ok THEN
             KeepMeta(p, name, meta)
           END;

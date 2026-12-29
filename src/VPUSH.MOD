@@ -35,6 +35,8 @@ TYPE
   RunDesc = RECORD
     mu: GO.Mutex;
     quit: Sync.AtomicBool;
+    (* set with quit: breaks the running uploads *)
+    cancel: Http.Cancel;
     queue: Job;
     sizes: Vcol.Map;
     (* packs of the push; bars of their own for each *)
@@ -53,131 +55,6 @@ TYPE
     run: Run;
     slot: INTEGER
   END;
-  (* The progress callback of Http names no request: one
-   procedure for each slot. *)
-
-PROCEDURE Sent0(sent, total: INTEGER);
-BEGIN
-  Vprog.SlotSent(0, sent, total)
-END Sent0;
-
-PROCEDURE Sent1(sent, total: INTEGER);
-BEGIN
-  Vprog.SlotSent(1, sent, total)
-END Sent1;
-
-PROCEDURE Sent2(sent, total: INTEGER);
-BEGIN
-  Vprog.SlotSent(2, sent, total)
-END Sent2;
-
-PROCEDURE Sent3(sent, total: INTEGER);
-BEGIN
-  Vprog.SlotSent(3, sent, total)
-END Sent3;
-
-PROCEDURE Sent4(sent, total: INTEGER);
-BEGIN
-  Vprog.SlotSent(4, sent, total)
-END Sent4;
-
-PROCEDURE Sent5(sent, total: INTEGER);
-BEGIN
-  Vprog.SlotSent(5, sent, total)
-END Sent5;
-
-PROCEDURE Sent6(sent, total: INTEGER);
-BEGIN
-  Vprog.SlotSent(6, sent, total)
-END Sent6;
-
-PROCEDURE Sent7(sent, total: INTEGER);
-BEGIN
-  Vprog.SlotSent(7, sent, total)
-END Sent7;
-
-PROCEDURE Sent8(sent, total: INTEGER);
-BEGIN
-  Vprog.SlotSent(8, sent, total)
-END Sent8;
-
-PROCEDURE Sent9(sent, total: INTEGER);
-BEGIN
-  Vprog.SlotSent(9, sent, total)
-END Sent9;
-
-PROCEDURE Sent10(sent, total: INTEGER);
-BEGIN
-  Vprog.SlotSent(10, sent, total)
-END Sent10;
-
-PROCEDURE Sent11(sent, total: INTEGER);
-BEGIN
-  Vprog.SlotSent(11, sent, total)
-END Sent11;
-
-PROCEDURE Sent12(sent, total: INTEGER);
-BEGIN
-  Vprog.SlotSent(12, sent, total)
-END Sent12;
-
-PROCEDURE Sent13(sent, total: INTEGER);
-BEGIN
-  Vprog.SlotSent(13, sent, total)
-END Sent13;
-
-PROCEDURE Sent14(sent, total: INTEGER);
-BEGIN
-  Vprog.SlotSent(14, sent, total)
-END Sent14;
-
-PROCEDURE Sent15(sent, total: INTEGER);
-BEGIN
-  Vprog.SlotSent(15, sent, total)
-END Sent15;
-
-PROCEDURE HookOf(slot: INTEGER): Http.Progress;
-
-  VAR
-    p: Http.Progress;
-
-BEGIN
-  CASE slot OF
-    0:
-      p := Sent0
-    | 1:
-      p := Sent1
-    | 2:
-      p := Sent2
-    | 3:
-      p := Sent3
-    | 4:
-      p := Sent4
-    | 5:
-      p := Sent5
-    | 6:
-      p := Sent6
-    | 7:
-      p := Sent7
-    | 8:
-      p := Sent8
-    | 9:
-      p := Sent9
-    | 10:
-      p := Sent10
-    | 11:
-      p := Sent11
-    | 12:
-      p := Sent12
-    | 13:
-      p := Sent13
-    | 14:
-      p := Sent14
-    | 15:
-      p := Sent15
-  END;
-  RETURN p
-END HookOf;
 
 PROCEDURE NewRun(sizes: Vcol.Map; count: INTEGER; bars: BOOLEAN)
   : Run;
@@ -188,6 +65,7 @@ PROCEDURE NewRun(sizes: Vcol.Map; count: INTEGER; bars: BOOLEAN)
 BEGIN
   NEW(run);
   run.quit := Sync.NewAtomicBool(FALSE);
+  run.cancel := Http.NewCancel();
   run.sizes := sizes;
   run.count := count;
   run.bars := bars;
@@ -304,8 +182,8 @@ BEGIN
     Vprog.Open("upload" + part, job.bytes, "B")
   END;
   Vprog.BeginSlot(slot, job.bytes, note);
-  Vnet.PostFile(job.url, path, ZipType, HookOf(slot), slot, run.
-    quit, status, body, err);
+  Vnet.PostFile(job.url, path, ZipType, slot, run.quit, run.
+    cancel, status, body, err);
   IF run.bars THEN
     Vprog.Close()
   ELSIF (err = NIL) & (status >= 200) & (status < 400) THEN
@@ -432,31 +310,6 @@ BEGIN
   RETURN n
 END Alive;
 
-(* Give up the running uploads: a body that ends short of
-   its length breaks the request, and the server stores
-   nothing of it. rt.ogo has no other way to cancel. *)
-
-PROCEDURE Cut(run: Run);
-
-  VAR
-    f: Files.File;
-    i: INTEGER;
-    err: GO.Error;
-
-BEGIN
-  GO.Lock(run.mu);
-  FOR i := 0 TO MaxStreams - 1 DO
-    IF run.tmp[i] # "" THEN
-      f := Files.OpenRW(run.tmp[i], err);
-      IF err = NIL THEN
-        err := Files.Truncate(f, 0);
-        err := Files.Close(f)
-      END
-    END
-  END;
-  GO.Unlock(run.mu)
-END Cut;
-
 (* Do the queued jobs with up to n streams. A failure or a
    stop signal ends all of them; does not return after a
    signal. *)
@@ -482,7 +335,7 @@ BEGIN
   END;
   IF Alive(run) > 0 THEN
     Sync.StoreBool(run.quit, TRUE);
-    Cut(run);
+    Http.CancelNow(run.cancel);
     waited := 0;
     WHILE (Alive(run) > 0) & (waited < GiveUpMs) DO
       Time.Sleep(10);

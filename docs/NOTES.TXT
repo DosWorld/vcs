@@ -236,8 +236,9 @@ Reliability rules (user request 2026-12-19)
 - 700 MB random file (this PC): commit 18 s, 31 MB
   RAM; push 3.7 s, 29 MB; server 46 MB; clone 8.6 s,
   33 MB (was 4.2 s, 2.8 GB before task 47).
-- Pull: fetch_objects() asks FETCH_BATCH (1000)
-  objects per /fetch; the response goes to a temp
+- Pull: Vfetch asks FetchBatch (250)
+  objects per /fetch, up to 4 requests at once;
+  the response goes to a temp
   file in .myvcs (a ZIP cannot be parsed before its
   end), then store_packed() checks each object by
   blocks while writing it, then renames it (fsync is
@@ -772,7 +773,8 @@ Linux check (2026-12-29, tasks 135-143)
 - Ubuntu 26.04 x86_64, no ogo there: the linux64 binaries
   pass every test that needs no ogo, SIGTERM included.
 - Not run there: test_big and the 192 MB push of test_vsrv
-  Stop (300 MB memory limit), SIGHUP, the ogo driver tests.
+  Stop (needs 600 MB, the machine has 951), the ogo driver
+  tests. SIGHUP is tested (test_sig).
 - macos64 binaries were never run.
 - An archive name that is a folder: Unix opens it, Windows
   does not; Sops.Acquire tests IsDir.
@@ -820,13 +822,29 @@ Archive format (task 156)
   Sidx reads it; Sstore writes it; Sblob uses it.
 - Every write of an object goes through Sstore.WriteObject.
   Only a push skips the check there (checked by Sops).
-- rt.ogo has no free-space call: --convert takes the space
-  by writing zeros. VCS_CONVERT_MAX is the test's limit.
-- A wrong end of a zlib stream cannot be told in one pass
-  (flate reads ahead through bufio), hence Sblob.Measure.
+- VCS_CONVERT_MAX stands for the free space in the test.
+- Flate.Consumed tells the end of a zlib stream, so that one
+  pass (Vvalid.VerifyFile) also finds bytes after it.
 - tests/test_zipf.py: VCS_OLD_SRV=<absolute path of a
   server before 156> adds the old-server conversion test.
 - Server files are replaced by Sidx.MoveOver: ReplaceFileW
   is not atomic on Windows (a kill there leaves only a
   ~RF*.TMP). The rename needs the target closed, and the new
   file has the rights of its folder, not of the old file.
+
+Channel of the owner's PC to the server (2026-12-29)
+----------------------------------------------------
+Random data over ssh, 8 s each, KB/s:
+
+  connections    1        4     6     8     12
+  upload         92-112   384   484   716   852
+  download       1370     3648  -     4912  -
+
+Upload grows with the number of connections, so a push uses
+8 streams. A pack holds whole objects: a push of 3 big
+objects has 3 streams only. Pull and clone use up to 4
+(task 150).
+Download measured 2026-12-29 on two occasions: the link
+limited each connection (1: 1.4 MB/s, 4: 3.6 MB/s), later
+the sum (1.6 to 1.8 MB/s for 1, 4 or 8). Then 4 streams gain
+no speed, only smaller repeats after a break.

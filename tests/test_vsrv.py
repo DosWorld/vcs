@@ -432,12 +432,15 @@ class Stop(unittest.TestCase):
         server = self.start()
         objs = [obj(os.urandom(32 << 20)) for _ in range(6)]
         body = pack(objs)
+        del objs
+        # apart: a slow machine must not copy it all first
         with socket.create_connection(
                 ("127.0.0.1", server.port), 60) as s:
             s.sendall((
                 f"POST /w/objects HTTP/1.0\r\n"
                 f"Content-Length: {len(body)}\r\n\r\n"
-            ).encode() + body)
+            ).encode())
+            s.sendall(body)
             end = time.monotonic() + 30
             while not (server.store.is_dir() and
                        server.files()):
@@ -1014,7 +1017,9 @@ class Answers(unittest.TestCase):
         self.assertIn(b'"dir", "head": "damaged"', body)
 
     def test_9_banner(self):
-        want = gold.of(self)
+        # taken on Windows
+        want = [line.replace("\\", os.sep)
+                for line in gold.of(self)]
         self.assertEqual(self.banner(), want)
 
     def banner(self):

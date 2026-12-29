@@ -171,7 +171,7 @@ class Packs(unittest.TestCase):
         self.pushed("fb", 1001)  # 1003 objects
         out = self.vcs(self.dir, "clone", f"{self.base}/fb",
                        "fbd")
-        self.assertIn("batch 2/2", out)
+        self.assertIn("batch 5/5", out)
         self.assertEqual(
             (self.dir / "fbd" / "f1000").read_text(), "data 1000")
 

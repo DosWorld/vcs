@@ -3,7 +3,8 @@ MODULE Vcmd3;
 (* Network and history commands: push, pull, reset, gc, clone. *)
 
 IMPORT Files, GO, Http, Json, Os, Strings, Time, Url, Vcfg, Vcmd1
-  , Vcmd2, Vcol, Vnet, Vprog, Vpush, Vrebase, Vstore, Vwork;
+  , Vcmd2, Vcol, Vfetch, Vnet, Vprog, Vpush, Vrebase, Vstore,
+  Vwork;
 
 VAR
   cloneOrigCwd, cloneDestAbs: STRING;
@@ -137,7 +138,7 @@ END RemoteHead;
 PROCEDURE FetchHead(remote, head: STRING; missing: Vcol.StrList;
   VAR status: INTEGER; VAR respBody: STRING; VAR err: GO.Error);
 BEGIN
-  Vnet.FetchObjects(remote, missing, status, respBody, err);
+  Vfetch.FetchObjects(remote, missing, status, respBody, err);
   IF (err = NIL) & (status < 400) & (head # "") & ~Vstore.
     IsCommitObj(head) THEN
     Vstore.Fail("Error: remote HEAD (" + Strings.Slice(head, 0, 8
@@ -363,7 +364,7 @@ BEGIN
     UNTIL ~Vcol.Next(cur)
   END;
   Vcol.Sort(toFetch);
-  Vnet.FetchObjects(remote, toFetch, status, respBody, err);
+  Vfetch.FetchObjects(remote, toFetch, status, respBody, err);
   CheckRemoteRes(status, respBody, err);
   IF newHead # "" THEN
     tree := Vstore.CommitTree(newHead, ok);

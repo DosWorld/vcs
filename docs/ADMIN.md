@@ -483,8 +483,8 @@ Total: 1 converted, 1 already converted, 0 failed
   after a zlib stream, not a ZIP, no space) is reported and
   left as it was; the others are converted; exit code 1.
 * Interrupted pushes are rolled back first, as at a start.
-* Before each repository the space for the new archive is
-  taken on disk (the old size and a little more), so a full
+* Before each repository the free space of the disk is
+  compared with the old size and a little more, so a full
   disk stops it early. `VCS_CONVERT_MAX` (bytes) refuses
   larger ones.
 * A killed run can be repeated: finished repositories are

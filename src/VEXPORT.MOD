@@ -44,32 +44,20 @@ BEGIN
   Os.WriteStderr(line)
 END ErrLn;
 
-(* The text of err; of a damaged archive without the dressing
-   of Sidx.BadZip, the common ones as Python words them. blob:
-   the object being read, "" none. *)
+(* The text of err, the common ones of a damaged archive as
+   Python words them. blob: the object being read, "" none. *)
 
 PROCEDURE ErrText(err: GO.Error; blob: STRING): STRING;
 
   VAR
-    s, mark, tail: STRING;
-    i: INTEGER;
+    s: STRING;
 
 BEGIN
-  s := GO.Text(err);
-  mark := "bad zip: ";
-  i := Strings.Find(s, mark, 0);
-  IF i >= 0 THEN
-    s := Strings.Slice(s, i + LEN(mark), LEN(s));
-    tail := ": invalid syntax";
-    IF Strings.HasSuffix(s, tail) THEN
-      (* also the closing quote *)
-      s := Strings.Slice(s, 0, LEN(s) - LEN(tail) - 1)
-    END;
-    IF s = "file is not a zip file" THEN
-      s := "File is not a zip file"
-    ELSIF (s = "bad CRC-32") & (blob # "") THEN
-      s := "Bad CRC-32 for file 'objects/" + blob + "'"
-    END
+  s := Sidx.ErrText(err);
+  IF s = "file is not a zip file" THEN
+    s := "File is not a zip file"
+  ELSIF (s = "bad CRC-32") & (blob # "") THEN
+    s := "Bad CRC-32 for file 'objects/" + blob + "'"
   END;
   RETURN s
 END ErrText;

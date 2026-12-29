@@ -10,7 +10,6 @@ IMPORT Files, Flate, GO, Hash, Sidx, Strings, Vcol, Vvalid;
 CONST
   (* the two bytes before a raw deflate body *)
   ZlibHead = 09C78H;
-  AdlerMod = 65521;
   (* header and Adler-32 around a deflate body *)
   WrapLen* = 6;
 
@@ -56,23 +55,6 @@ END AdlerText;
 PROCEDURE ZlibHeadText*(): STRING;
   RETURN zHead
 END ZlibHeadText;
-
-(* The Adler-32 of two blocks from those of each; len2 is
-   the length of the second. *)
-
-PROCEDURE AdlerJoin(a1, a2, len2: INTEGER): INTEGER;
-
-  VAR
-    rem, a, b, low: INTEGER;
-
-BEGIN
-  rem := len2 MOD AdlerMod;
-  low := a1 MOD 65536;
-  a := (low + a2 MOD 65536 + AdlerMod - 1) MOD AdlerMod;
-  b := (rem * low + a1 DIV 65536 + a2 DIV 65536 + AdlerMod - rem
-    ) MOD AdlerMod;
-  RETURN b * 65536 + a
-END AdlerJoin;
 
 (* Close and remove a temporary file; NIL is none. *)
 
@@ -215,7 +197,7 @@ BEGIN
         IF (rerr = NIL) & (n > 0) THEN
           Hash.Write(h, buf.b, n);
           crc := Hash.Crc32(buf.b, n, crc);
-          adler := AdlerJoin(adler, Hash.Adler32(buf.b, n), n);
+          adler := Hash.Adler32Add(buf.b, n, adler);
           size := size + n;
           err := Files.WriteBlock(plain, buf.b, n);
           IF (err = NIL) & (tick # NIL) THEN
@@ -727,88 +709,46 @@ BEGIN
   RETURN err
 END Unpack;
 
-(* f, a zlib stream that VerifyFile accepted: its length,
-   size, CRC-32 and Adler-32. FALSE: it has a preset dictionary
-   or bytes after its Adler-32. To tell the latter it is read
-   again without its last byte, which must end early. f is
-   cut. *)
+(* f is one zlib stream, and nothing else, of data whose
+   SHA-256 is sha. With useBudget the data count against b.
+   A preset dictionary, even the empty one, is refused: the
+   header is not stored. *)
 
-PROCEDURE Measure(f: Files.File; buf: Vcol.IoBuf; VAR meta: Meta
-  ; VAR err: GO.Error): BOOLEAN;
+PROCEDURE Check*(sha: STRING; f: Files.File; VAR b: Vvalid.Budget
+  ; useBudget: BOOLEAN; VAR meta: Meta; VAR tooLarge: BOOLEAN;
+  VAR err: GO.Error): BOOLEAN;
 
   VAR
-    rd: Flate.Reader;
     head: ARRAY 2 OF BYTE;
     last: ARRAY 4 OF BYTE;
-    n, i: INTEGER;
-    rerr, cerr: GO.Error;
+    used, n, i: INTEGER;
     ok: BOOLEAN;
 
 BEGIN
   ok := FALSE;
-  meta.fsize := 0;
-  meta.crc := 0;
+  tooLarge := FALSE;
   meta.adler := 0;
   meta.size := Files.Size(f, err);
-  IF (err = NIL) & (meta.size > WrapLen) THEN
-    err := Files.Seek(f, 0);
-    IF err = NIL THEN
-      Files.ReadFull(f, head, n, err)
-    END;
-    IF err = NIL THEN
-      err := Files.Seek(f, meta.size - 4)
-    END;
+  IF err = NIL THEN
+    err := Files.Seek(f, 0)
+  END;
+  IF err = NIL THEN
+    Files.ReadFull(f, head, n, err)
+  END;
+  IF err = NIL THEN
+    err := Files.Seek(f, 0)
+  END;
+  IF (err = NIL) & (n = 2) & ~ODD(head[1] DIV 32) & Vvalid.
+    VerifyFile(sha, f, b, useBudget, tooLarge, meta.fsize, meta.
+    crc, used) & (used = meta.size) THEN
+    err := Files.Seek(f, meta.size - 4);
     IF err = NIL THEN
       Files.ReadFull(f, last, n, err)
     END;
     FOR i := 0 TO 3 DO
       meta.adler := meta.adler * 256 + last[i]
     END;
-    IF err = NIL THEN
-      err := Files.Truncate(f, meta.size - 1)
-    END;
-    IF err = NIL THEN
-      err := Files.Seek(f, 0)
-    END;
-    (* method 8, no dictionary *)
-    IF (err = NIL) & (head[0] MOD 16 = 8) & ~ODD(head[1] DIV 32)
-      THEN
-      rd := Flate.NewReader(f, err);
-      IF err = NIL THEN
-        REPEAT
-          rerr := Flate.Read(rd, buf.b, n);
-          IF n > 0 THEN
-            meta.crc := Hash.Crc32(buf.b, n, meta.crc);
-            meta.fsize := meta.fsize + n
-          END
-        UNTIL (rerr # NIL) OR (n = 0);
-        cerr := Flate.CloseReader(rd);
-        ok := (rerr # NIL) & Strings.Contains(GO.Text(rerr),
-          "unexpected EOF")
-      END
-    END
-  END;
-  RETURN ok
-END Measure;
-
-(* f is one zlib stream, and nothing else, of data whose
-   SHA-256 is sha. With useBudget the data count against b.
-   f is cut by its last byte; buf is work space. *)
-
-PROCEDURE Check*(sha: STRING; f: Files.File; VAR b: Vvalid.Budget
-  ; useBudget: BOOLEAN; buf: Vcol.IoBuf; VAR meta: Meta; VAR
-  tooLarge: BOOLEAN; VAR err: GO.Error): BOOLEAN;
-
-  VAR
-    ok: BOOLEAN;
-
-BEGIN
-  ok := FALSE;
-  tooLarge := FALSE;
-  err := Files.Seek(f, 0);
-  IF (err = NIL) & Vvalid.VerifyFile(sha, f, b, useBudget,
-    tooLarge) THEN
-    ok := Measure(f, buf, meta, err)
+    ok := err = NIL
   END;
   RETURN ok
 END Check;

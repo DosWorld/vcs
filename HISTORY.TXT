@@ -1,3 +1,13 @@
+2026-12-29 [146] Tests for push bars, Esc, the INDEX cache, Windows access rights, merges over 8 MB.
+2026-12-29 [159] A full disk during a pull ends it at once in plain words, not as a network error after 6 s.
+2026-12-29 [155] Checked a full disk and a 4.7 GB archive; --convert tells the lack of space in plain words.
+2026-12-29 [150] Pull and clone fetch batches of 250 objects over up to 4 connections; a broken one repeats only its batch.
+2026-12-29 [157] Server drops a client silent for 60 s inside a request body (VCS_BODY_SILENCE).
+2026-12-29 [158] New ogo: one inflate for each pushed object, push cancelled by Http.Cancel, free space asked for.
+2026-12-29 [153] Push uses 8 streams by default: the channel gives each about 100 KB/s.
+2026-12-29 [147] Tests pass on Linux, one of 600 MB not run; new tests of SIGHUP, SIGINT and of signals ignored at the start.
+2026-12-29 [155] Commit page: files beyond the limit of 10000 lines are listed, not compared.
+2026-12-29 [155] Server: an unreadable journal is kept; folder synced around a journal.
 2026-12-29 [156] Server on Windows replaces files by one rename.
 2026-12-29 [156] Server archives are readable by any ZIP tool.
 2026-12-29 [155] A client killed under Windows no longer loses HEAD; copies of a killed checkout are removed.

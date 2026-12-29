@@ -1196,6 +1196,13 @@ class ServerModules(unittest.TestCase):
         self.assertFalse(jpath.exists())
         self.assertFalse(gjpath.exists())
 
+        # A journal that cannot be read is kept, not dropped
+        gjpath.mkdir()
+        r = run(self._driver(), "recover", good_z)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertTrue(gjpath.is_dir())
+        gjpath.rmdir()
+
         # Journal whose comment contains "PK\x05\x06" still validates cleanly
         cz = w / "c.zip"
         fixlib.write_zip(cz, [(s1, v1)], "xPK\x05\x06y")
@@ -1442,6 +1449,23 @@ class ServerModules(unittest.TestCase):
             got_d = json.loads(diff_out.read_text("utf-8"))
             py_d = gold.of(self)
             self.assertEqual(got_d, py_d, f"use_pk={use_pk}")
+        # After the last line of the page no file is read
+        dt3 = dput(json.dumps({
+            "a_many.txt": b_many2, "b_many.txt": b_many1,
+            "c_miss.txt": b_miss}, sort_keys=True).encode())
+        dc3 = dput(json.dumps({
+            "tree": dt3, "parent": "", "author": "a",
+            "timestamp": "3", "message": "big"}).encode())
+        fixlib.write_zip(zdiff, sorted(d_objs.items()), dc3)
+        self._run_drv("shist_diff", zdiff, dc3, "1", diff_out)
+        a, b, c = json.loads(diff_out.read_text("utf-8"))["files"]
+        self.assertEqual((a["add"], a["note"]), (6000, ""))
+        self.assertEqual((b["add"], b["note"]),
+                         (6000, "diff truncated"))
+        self.assertEqual(c, {"path": "c_miss.txt", "lines": [],
+                             "status": "A",
+                             "note": "diff truncated"})
+        fixlib.write_zip(zdiff, sorted(d_objs.items()), dc2)
         # Non-commit returns NULL
         self._run_drv("shist_diff", zdiff, b_old, "1", diff_out)
         self.assertEqual(diff_out.read_text("utf-8"), "NULL")

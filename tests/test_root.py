@@ -59,7 +59,9 @@ class Base(unittest.TestCase):
             [*client(), *args], cwd=cwd or self.w,
             capture_output=True, text=True, timeout=60,
             creationflags=NOWINDOW,
-            env=dict(os.environ, VCS_USER="alice"))
+            # PWD: the path as given, as a shell sets it
+            env=dict(os.environ, VCS_USER="alice",
+                     PWD=str(cwd or self.w)))
         out = r.stdout + r.stderr
         self.assertEqual(r.returncode, code, out)
         return out
