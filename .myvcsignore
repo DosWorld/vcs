@@ -1,0 +1,5 @@
+build/
+__go__/
+*.pyc
+__pycache__/
+tests/__pycache__/
